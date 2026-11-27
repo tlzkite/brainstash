@@ -67,6 +67,7 @@ header {
   position: sticky; top: 0; z-index: 5;
 }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: -.01em; }
+.brand .ver { font-size: 12px; font-weight: 500; color: var(--muted); letter-spacing: 0; margin-left: -4px; }
 .brand .logo { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); display: grid; place-items: center; }
 .today-date { color: var(--muted); font-size: 14px; }
 .spacer { flex: 1; }
@@ -248,7 +249,7 @@ details.fold[open] > summary h2::before { content: "-"; }
 <header>
   <div class="brand">
     <span class="logo"><svg width="16" height="16" viewBox="0 0 32 32"><path d="M8 16.5l5 5L24 10.5" stroke="#fff" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
-    brainstash
+    brainstash <span class="ver" title="Version of the running dashboard">(v__BRAINSTASH_VERSION__)</span>
   </div>
   <span class="today-date" id="date"></span>
   <span class="spacer"></span>

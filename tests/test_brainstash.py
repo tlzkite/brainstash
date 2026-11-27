@@ -896,7 +896,7 @@ def test_ui_hints_keep_a_non_default_port(db, capsys, monkeypatch):
     assert run("ui", "--status") == 1
     out = capsys.readouterr().out
     assert "Start it with: stash ui" in out and "--port" not in out, "no --port for the default"
-    info = {"app": "brainstash", "pid": 1, "started_at": "x", "version": "v", "db": "/tmp/t.db"}
+    info = {"app": "brainstash", "pid": 1, "started_at": "x", "version": cli.VERSION, "db": "/tmp/t.db"}
     monkeypatch.setattr(cli, "server_info", lambda port: info)
     assert run("ui", "--status", "--port", "18999") == 0
     assert "stash ui --stop --port 18999" in capsys.readouterr().out
@@ -932,3 +932,66 @@ def test_rename_near_miss_outside_a_project_has_no_quote_hint(db, project_dir, m
     assert run("rename", "Hom", "Garden") == 1
     err = capsys.readouterr().err
     assert 'did you mean "Home"' in err and "quote" not in err
+
+
+
+# ---- regressions: dashboard version ----------------------------------------
+
+def test_dashboard_header_shows_the_running_version(server):
+    from brainstash import __version__
+    with urllib.request.urlopen(server + "/") as r:
+        page = r.read().decode()
+    assert f'<span class="ver" title="Version of the running dashboard">(v{__version__})</span>' in page
+    assert "__BRAINSTASH_VERSION__" not in page
+
+
+def old_dashboard(monkeypatch, version):
+    """Pretend a dashboard from `version` runs until it is asked to stop."""
+    state = {"running": True, "stopped": 0, "started": 0}
+    info = {"app": "brainstash", "pid": 4242, "started_at": "x", "version": version, "db": "/tmp/t.db"}
+    monkeypatch.setattr(cli, "server_info", lambda port: dict(info, version=version if state["started"] == 0 else cli.VERSION)
+                        if state["running"] else None)
+    monkeypatch.setattr(cli, "ping", lambda port: state["running"])
+    monkeypatch.setattr(cli, "port_busy", lambda port: state["running"])
+
+    def stop(port):
+        state["running"] = False
+        state["stopped"] += 1
+        return True
+
+    class FakePopen:
+        def __init__(self, *a, **k):
+            state["running"] = True
+            state["started"] += 1
+    monkeypatch.setattr(cli, "stop_dashboard", stop)
+    monkeypatch.setattr(cli.subprocess, "Popen", FakePopen)
+    return state
+
+
+def test_ui_restarts_a_dashboard_from_another_version(db, monkeypatch, capsys):
+    state = old_dashboard(monkeypatch, "26.1.1")
+    assert run("ui", "--no-open", "--port", "18999") == 0
+    out = capsys.readouterr().out
+    assert state["stopped"] == 1 and state["started"] == 1
+    assert f"Restarted the dashboard: it was running 26.1.1, now {cli.VERSION}" in out
+
+
+def test_ui_leaves_a_current_dashboard_alone(db, monkeypatch, capsys):
+    state = old_dashboard(monkeypatch, cli.VERSION)
+    assert run("ui", "--no-open", "--port", "18999") == 0
+    assert state["stopped"] == 0 and state["started"] == 0
+    assert "Restarted" not in capsys.readouterr().out
+
+
+def test_ui_reports_a_dashboard_that_will_not_stop(db, monkeypatch, capsys):
+    old_dashboard(monkeypatch, "26.1.1")
+    monkeypatch.setattr(cli, "stop_dashboard", lambda port: False)
+    assert run("ui", "--no-open", "--port", "18999") == 1
+    assert "runs 26.1.1" in capsys.readouterr().err
+
+
+def test_ui_status_warns_about_a_version_mismatch(db, monkeypatch, capsys):
+    old_dashboard(monkeypatch, "26.1.1")
+    assert run("ui", "--status", "--port", "18999") == 0
+    err = capsys.readouterr().err
+    assert f"this dashboard runs 26.1.1 but stash is {cli.VERSION}" in err and "stash ui --port 18999" in err

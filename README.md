@@ -60,7 +60,8 @@ uv tool upgrade --python 3.14 brainstash
 
 After that, the plain command works. `stash -v` shows the version you have. Your
 tasks are kept: they live in the data file (see Data below), not in the tool's
-install folder.
+install folder. A dashboard that was already running keeps the old version until the
+next `stash ui`, which restarts it on the new one.
 
 ### Uninstall
 
@@ -210,6 +211,11 @@ park tasks. Finishing a regular task shows an Undo button for a few seconds that
 the task back exactly as it was (same percent, started or not, someday or not), so a
 misclick costs nothing. A daily check-off has no Undo; click it again to uncheck.
 Changes made in the terminal show up within about 10 seconds.
+
+The header shows the version of the running dashboard, for example
+`brainstash (v26.11.3)`. If `stash ui` finds a dashboard from a different version
+still running (say, after an upgrade), it restarts it on the installed version, and
+`stash ui --status` warns about the mismatch.
 
 If the port is taken by another program, `stash ui` says so and exits; pick another
 with `--port N`. A dashboard started with `--port N` is checked and stopped with the

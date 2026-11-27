@@ -147,7 +147,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": "forbidden"})
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
-            return self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            # The header shows the version of this running server, which can lag behind an upgrade.
+            page = PAGE.read_bytes().replace(b"__BRAINSTASH_VERSION__", __version__.encode())
+            return self._send(200, page, "text/html; charset=utf-8")
         if path == "/api/ping":
             return self._json(200, {
                 "app": "brainstash",

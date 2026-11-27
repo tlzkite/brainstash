@@ -597,6 +597,9 @@ def ui_status(port: int) -> int:
             say(f"  {out(f'{label:<{width}}', 'gray')}{val}")
     stop_label = "Stop it with:"
     say(f"  {out(f'{stop_label:<{width}}', 'gray')}stash ui --stop{port_flag(port)}")
+    if info.get("version") != VERSION:
+        warn(f"this dashboard runs {info.get('version') or 'an unknown version'} but stash is {VERSION}; "
+             f"run: stash ui{port_flag(port)}  (it restarts the dashboard on the new version)")
     return 0
 
 
@@ -615,6 +618,23 @@ def open_browser(url: str) -> None:
     webbrowser.open(url)
 
 
+def stop_dashboard(port: int) -> bool:
+    """Ask the dashboard on this port to shut down; True once it no longer answers."""
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/shutdown", data=b"{}", method="POST",
+        headers={"Content-Type": "application/json", "X-Brainstash": "1"},
+    )
+    try:
+        urllib.request.urlopen(req, timeout=2).read()
+    except OSError:
+        pass  # the server may close the connection as it exits; the ping below decides
+    for _ in range(30):
+        if not ping(port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def cmd_ui(opts: dict) -> int:
     port = opts["port"]
     url = f"http://127.0.0.1:{port}/"
@@ -627,21 +647,11 @@ def cmd_ui(opts: dict) -> int:
             else:
                 warn(f"no dashboard is running on port {port}")
             return 0
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/shutdown", data=b"{}", method="POST",
-            headers={"Content-Type": "application/json", "X-Brainstash": "1"},
-        )
-        try:
-            urllib.request.urlopen(req, timeout=2).read()
-        except OSError:
-            pass  # the server may close the connection as it exits; the ping below decides
-        for _ in range(30):
-            if not ping(port):
-                ok("Dashboard stopped.")
-                return 0
-            time.sleep(0.1)
-        pid = (server_info(port) or {}).get("pid", "unknown")
-        return fail(f"the dashboard on port {port} is still running (process id {pid})")
+        if not stop_dashboard(port):
+            pid = (server_info(port) or {}).get("pid", "unknown")
+            return fail(f"the dashboard on port {port} is still running (process id {pid})")
+        ok("Dashboard stopped.")
+        return 0
     if opts["foreground"]:
         from .server import bind, serve
         try:
@@ -655,6 +665,14 @@ def cmd_ui(opts: dict) -> int:
         return 0
     if not ping(port) and port_busy(port):
         return fail(f"port {port} is in use by another program. Pick another port with: stash ui --port N")
+    restarted_from = None
+    info = server_info(port)
+    if info and info.get("version") != VERSION:
+        # Left running from before an upgrade: it would keep serving the old code.
+        restarted_from = info.get("version") or "an unknown version"
+        if not stop_dashboard(port):
+            return fail(f"the dashboard on port {port} runs {restarted_from}, not {VERSION}, "
+                        f"and could not be stopped (process id {info.get('pid', 'unknown')})")
     if not ping(port):
         log = default_db_path().parent / "dashboard.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -672,6 +690,8 @@ def cmd_ui(opts: dict) -> int:
             return fail(f"the dashboard did not start; see {log}")
     if opts["open"]:
         open_browser(url)
+    if restarted_from:
+        ok(f"Restarted the dashboard: it was running {restarted_from}, now {VERSION}")
     ok(f"Dashboard running at {url}")
     say(out(f"  It keeps running in the background. Stop it with: stash ui --stop{port_flag(port)}", "gray"))
     return 0
@@ -709,7 +729,7 @@ def help_text() -> str:
         ("link NAME", "Point an existing project (NAME is exact) at the current folder"),
         ("archive [NAME]", "Hide a project (NAME or -p NAME is exact) from the list; run again to restore"),
         ("wins [DAYS]", "What you finished lately (DAYS optional, default: 7)"),
-        ("ui", "Open the browser dashboard (starts it in the background)"),
+        ("ui", "Open the browser dashboard (starts it in the background; restarts one left from an older version)"),
         ("ui --status", "Show whether the background dashboard is running"),
         ("ui --stop", "Stop the background dashboard"),
         ("context", "Plain summary of this folder's tasks, for scripts and editor hooks"),
