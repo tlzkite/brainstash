@@ -165,8 +165,9 @@ stash done 4                    # checked off for today; resets tomorrow
 | `stash archive [NAME]` | Hide a project; run again to restore |
 | `stash wins [DAYS]` | What you finished lately |
 | `stash ui` | Start the dashboard in the background and open it |
-| `stash ui --status` | Show whether the background dashboard is running |
+| `stash ui --status` | Show whether the background dashboard is running, with its version and Python |
 | `stash ui --stop` | Stop the background dashboard |
+| `stash status` | The installed version, its Python, how it was installed, the data file, and the dashboard if it is running |
 | `stash context` | Plain summary of this folder's tasks, for scripts and hooks |
 | `stash help` | Same as `stash --help` |
 
@@ -204,7 +205,9 @@ Status is worked out from activity, never set by hand:
 
 `stash ui` starts a small local server in the background and opens your browser. It keeps
 running after the command returns; `stash ui --status` shows whether it is running
-(with its process id and start time), and `stash ui --stop` stops it. In the
+(with its process id, start time, version, and Python), and `stash ui --stop` stops
+it. `stash status` shows the same dashboard details along with stash's own version,
+Python, install source, and data file, or says the dashboard is not running. In the
 dashboard you can add tasks (press `n` on a project page), check them off, set
 progress with one click, rename, archive, and create projects and areas, and move or
 park tasks. Finishing a regular task shows an Undo button for a few seconds that puts
@@ -213,7 +216,7 @@ misclick costs nothing. A daily check-off has no Undo; click it again to uncheck
 Changes made in the terminal show up within about 10 seconds.
 
 The header shows the version of the running dashboard, for example
-`brainstash (v26.11.3)`. If `stash ui` finds a dashboard from a different version
+`brainstash (v26.11.4)`. If `stash ui` finds a dashboard from a different version
 still running (say, after an upgrade), it restarts it on the installed version, and
 `stash ui --status` warns about the mismatch.
 

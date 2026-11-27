@@ -995,3 +995,135 @@ def test_ui_status_warns_about_a_version_mismatch(db, monkeypatch, capsys):
     assert run("ui", "--status", "--port", "18999") == 0
     err = capsys.readouterr().err
     assert f"this dashboard runs 26.1.1 but stash is {cli.VERSION}" in err and "stash ui --port 18999" in err
+
+
+# ---- status ------------------------------------------------------------------
+
+def no_dashboard(monkeypatch):
+    monkeypatch.setattr(cli, "server_info", lambda port: None)
+    monkeypatch.setattr(cli, "port_busy", lambda port: False)
+
+
+def test_ping_reports_the_server_python(server):
+    import platform
+    with urllib.request.urlopen(server + "/api/ping") as r:
+        info = json.load(r)
+    assert info["python"] == platform.python_version() and info["python_path"]
+
+
+def test_ui_status_shows_the_dashboard_python(db, monkeypatch, capsys):
+    info = {"app": "brainstash", "pid": 7, "started_at": "x", "version": cli.VERSION, "db": "/tmp/t.db",
+            "python": "3.14.10", "python_path": "/opt/py/bin/python"}
+    monkeypatch.setattr(cli, "server_info", lambda port: info)
+    assert run("ui", "--status", "--port", "18999") == 0
+    assert "Python        3.14.10  (/opt/py/bin/python)" in capsys.readouterr().out
+    del info["python"]  # a dashboard from before this field existed
+    assert run("ui", "--status", "--port", "18999") == 0
+    assert "Python" not in capsys.readouterr().out
+
+
+def test_status_without_data_or_dashboard(tmp_path, monkeypatch, capsys):
+    import platform
+    no_dashboard(monkeypatch)
+    path = tmp_path / "none" / "tasks.db"
+    monkeypatch.setenv("BRAINSTASH_DB", str(path))
+    assert run("status") == 0, "a stopped dashboard is not an error"
+    out = capsys.readouterr().out
+    assert out.startswith("\n") and f"stash {cli.VERSION}" in out
+    assert f"Python        {platform.python_version()}" in out
+    assert "not created yet" in out and "No dashboard is running on port 8765" in out
+    assert not path.parent.exists(), "status never creates the data file"
+
+
+def test_status_counts_and_running_dashboard(db, monkeypatch, capsys):
+    p = db.create_project("Home")
+    db.add_task(p["id"], "water")
+    db.add_task(p["id"], "pills", daily=True)
+    db.complete_task(db.add_task(p["id"], "done one")["id"])
+    info = {"app": "brainstash", "pid": 7, "started_at": "x", "version": cli.VERSION, "db": str(db.path),
+            "python": "3.14.10", "python_path": "/opt/py/bin/python"}
+    monkeypatch.setattr(cli, "server_info", lambda port: info)
+    assert run("status", "--port", "18999") == 0
+    out = capsys.readouterr().out
+    assert "(1 project, 1 open task, 1 daily)" in out
+    assert "Dashboard is running at http://127.0.0.1:18999/" in out and "Process id    7" in out
+
+
+def test_status_describes_how_stash_was_installed(monkeypatch):
+    import importlib.metadata
+
+    class Dist:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def read_text(self, name):
+            return self.raw
+
+    cases = [
+        ('{"url": "file:///home/x/code/brainstash", "dir_info": {"editable": true}}', "editable, from /home/x/code/brainstash"),
+        ('{"url": "https://github.com/tlzkite/brainstash", "vcs_info": {"vcs": "git", "commit_id": "839a32f0123"}}',
+         "from https://github.com/tlzkite/brainstash at commit 839a32f"),
+        ('{"url": "https://github.com/tlzkite/brainstash", "vcs_info": {"vcs": "git", "commit_id": "0eb27c7aa", '
+         '"requested_revision": "0eb27c7"}}', "pinned to 0eb27c7"),
+        (None, "from a package index"),
+    ]
+    for raw, expected in cases:
+        monkeypatch.setattr(importlib.metadata, "distribution", lambda name, raw=raw: Dist(raw))
+        assert expected in cli.install_source(), raw
+
+    def missing(name):
+        raise importlib.metadata.PackageNotFoundError(name)
+    monkeypatch.setattr(importlib.metadata, "distribution", missing)
+    assert "source folder" in cli.install_source()
+
+
+
+def test_status_counts_skip_someday_and_archived(db, monkeypatch, capsys):
+    no_dashboard(monkeypatch)
+    live = db.create_project("Live")
+    db.add_task(live["id"], "open one")
+    db.toggle_someday(db.add_task(live["id"], "parked")["id"])
+    gone = db.create_project("Gone")
+    db.add_task(gone["id"], "in an archived project")
+    db.add_task(gone["id"], "archived daily", daily=True)
+    db.set_archived(gone["id"], True)
+    assert run("status") == 0
+    assert "(1 project, 1 open task, 0 daily)" in capsys.readouterr().out
+
+
+def test_status_opens_the_data_file_read_only(db, monkeypatch, capsys):
+    import sqlite3
+    no_dashboard(monkeypatch)
+    db.create_project("Home")
+    before = (db.path.stat().st_mtime_ns, db.path.read_bytes())
+    opened = []
+    real_connect = sqlite3.connect
+
+    def spy(target, *a, **k):
+        opened.append((str(target), k.get("uri")))
+        return real_connect(target, *a, **k)
+    monkeypatch.setattr(cli.sqlite3, "connect", spy)
+    assert run("status") == 0
+    assert "(1 project, 0 open tasks, 0 daily)" in capsys.readouterr().out
+    # SQLite quietly falls back to read-only on a protected file, so check the open itself.
+    assert opened and all(uri and t.endswith("?mode=ro") for t, uri in opened), opened
+    assert (db.path.stat().st_mtime_ns, db.path.read_bytes()) == before, "the data file was not touched"
+
+
+def test_status_survives_odd_install_records(monkeypatch):
+    import importlib.metadata
+
+    class Dist:
+        def __init__(self, raw):
+            self.raw = raw
+
+        def read_text(self, name):
+            return self.raw
+
+    for raw in ("[1, 2]", '{"url": 5}', '{"url": "file:///x", "dir_info": "no"}',
+                '{"url": "https://h/r", "vcs_info": {"commit_id": 7}}', "not json", '"just a string"'):
+        monkeypatch.setattr(importlib.metadata, "distribution", lambda name, raw=raw: Dist(raw))
+        assert isinstance(cli.install_source(), str), raw
+    tracked = '{"url": "https://h/r", "vcs_info": {"commit_id": "839a32f0", "requested_revision": "main"}}'
+    monkeypatch.setattr(importlib.metadata, "distribution", lambda name: Dist(tracked))
+    assert cli.install_source() == "from https://h/r at commit 839a32f (tracking main)"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import shutil
 import sqlite3
 import subprocess
@@ -12,6 +13,7 @@ import sys
 import http.client
 import time
 import traceback
+import urllib.parse
 import urllib.request
 import webbrowser
 from datetime import datetime
@@ -574,32 +576,123 @@ def port_flag(port: int) -> str:
     return "" if port == DEFAULT_PORT else f" --port {port}"
 
 
-def ui_status(port: int) -> int:
+ROW_WIDTH = len("Dashboard log ")
+
+
+def row(label: str, value) -> None:
+    say(f"  {out(f'{label:<{ROW_WIDTH}}', 'gray')}{value}")
+
+
+def python_text(version: str | None, path: str | None) -> str | None:
+    if not version:
+        return None
+    return f"{version}  {out('(' + short_path(path) + ')', 'gray')}" if path else version
+
+
+def dashboard_report(port: int) -> bool:
+    """Print what is known about the dashboard on this port. True if one is running."""
     info = server_info(port)
-    say()
     if not info:
         if port_busy(port):
             say(out(f"Port {port} is in use by another program, not a dashboard.", "yellow")
                 + out("  Pick another port with: stash ui --port N", "gray"))
         else:
-            say(out(f"No dashboard is running on port {port}.", "yellow") + out(f"  Start it with: stash ui{port_flag(port)}", "gray"))
-        return 1
+            say(out(f"No dashboard is running on port {port}.", "yellow")
+                + out(f"  Start it with: stash ui{port_flag(port)}", "gray"))
+        return False
     ok(f"Dashboard is running at http://127.0.0.1:{port}/")
-    rows = [
+    for label, val in (
         ("Process id", info.get("pid")),
         ("Started", info.get("started_at")),
         ("Version", info.get("version")),
+        # Older dashboards do not report their Python, so the row is left out for them.
+        ("Python", python_text(info.get("python"), info.get("python_path"))),
         ("Data file", short_path(info["db"]) if info.get("db") else None),
-    ]
-    width = len("Stop it with: ")
-    for label, val in rows:
+    ):
         if val is not None:
-            say(f"  {out(f'{label:<{width}}', 'gray')}{val}")
-    stop_label = "Stop it with:"
-    say(f"  {out(f'{stop_label:<{width}}', 'gray')}stash ui --stop{port_flag(port)}")
+            row(label, val)
+    row("Stop it with:", f"stash ui --stop{port_flag(port)}")
     if info.get("version") != VERSION:
         warn(f"this dashboard runs {info.get('version') or 'an unknown version'} but stash is {VERSION}; "
              f"run: stash ui{port_flag(port)}  (it restarts the dashboard on the new version)")
+    return True
+
+
+def ui_status(port: int) -> int:
+    say()
+    return 0 if dashboard_report(port) else 1
+
+
+def install_source() -> str:
+    """How this copy of stash was installed, from the package's install record."""
+    import importlib.metadata
+    try:
+        raw = importlib.metadata.distribution("brainstash").read_text("direct_url.json")
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed as a package (running from a source folder)"
+    if not raw:
+        return "from a package index"
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = None
+    # Read defensively: status must never fail because of an odd install record.
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(url, str) or not url:
+        return "unknown (unreadable install record)"
+    dir_info = data.get("dir_info") if isinstance(data.get("dir_info"), dict) else {}
+    vcs = data.get("vcs_info") if isinstance(data.get("vcs_info"), dict) else {}
+    if url.startswith("file://"):
+        where = short_path(urllib.parse.unquote(urllib.parse.urlparse(url).path))
+        if dir_info.get("editable") is True:
+            return f"editable, from {where} (edits take effect right away)"
+        return f"from {where}"
+    commit = vcs.get("commit_id")
+    if isinstance(commit, str) and commit:
+        ref = vcs.get("requested_revision")
+        if isinstance(ref, str) and ref and not commit.startswith(ref):
+            # A branch or tag name: it moves, so it is a tracked ref, not a pin.
+            return f"from {url} at commit {commit[:7]} (tracking {ref})"
+        pinned = f", pinned to {ref}" if isinstance(ref, str) and ref else ""
+        return f"from {url} at commit {commit[:7]}{pinned}"
+    return f"from {url}"
+
+
+def data_summary(path: Path) -> str:
+    """Counts from the data file, opened read-only so status never creates or changes it."""
+    if not path.exists():
+        return "not created yet; the first stash add creates it"
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        try:
+            projects = con.execute("SELECT count(*) FROM projects WHERE archived_at IS NULL").fetchone()[0]
+            # Tasks in archived projects are left out, like the projects themselves.
+            live = "project_id IN (SELECT id FROM projects WHERE archived_at IS NULL)"
+            open_ = con.execute(
+                "SELECT count(*) FROM tasks WHERE completed_at IS NULL AND repeat IS NULL AND someday = 0"
+                f" AND {live}"
+            ).fetchone()[0]
+            daily = con.execute(f"SELECT count(*) FROM tasks WHERE repeat = 'daily' AND {live}").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        return f"cannot be read ({e})"
+    return (f"{projects} {plural(projects, 'project')}, {open_} open {plural(open_, 'task')}, "
+            f"{daily} daily")
+
+
+def cmd_status(port: int) -> int:
+    """stash itself, its data, and the dashboard. Always exits 0: a stopped dashboard is not an error."""
+    db = default_db_path()
+    say()
+    say(f"{out('stash', 'bold')} {out(VERSION, 'green')}")
+    row("Python", python_text(platform.python_version(), sys.executable))
+    row("Installed", install_source())
+    row("Data file", f"{short_path(str(db))}  {out('(' + data_summary(db) + ')', 'gray')}")
+    row("Dashboard log", short_path(str(db.parent / "dashboard.log")))
+    say()
+    dashboard_report(port)
+    say()
     return 0
 
 
@@ -730,8 +823,9 @@ def help_text() -> str:
         ("archive [NAME]", "Hide a project (NAME or -p NAME is exact) from the list; run again to restore"),
         ("wins [DAYS]", "What you finished lately (DAYS optional, default: 7)"),
         ("ui", "Open the browser dashboard (starts it in the background; restarts one left from an older version)"),
-        ("ui --status", "Show whether the background dashboard is running"),
+        ("ui --status", "Show whether the background dashboard is running, with its version and Python"),
         ("ui --stop", "Stop the background dashboard"),
+        ("status", "Version, Python, install, data file, and the dashboard (if it is running)"),
         ("context", "Plain summary of this folder's tasks, for scripts and editor hooks"),
         ("help", "Show this help (same as --help)"),
     ]
@@ -741,7 +835,7 @@ def help_text() -> str:
         ("", "", "With add, a new area is created if none matches. Default: current folder", None),
         ("-d, --daily", "optional", "With add: a daily task that resets every day. Default: off", None),
         ("-a, --all", "optional", "Include done, someday, and archived items. Default: off", None),
-        ("    --port N", "optional", f"With ui, --status, --stop: the dashboard's port. Default: {DEFAULT_PORT}",
+        ("    --port N", "optional", f"With ui, --status, --stop, or status: the dashboard's port. Default: {DEFAULT_PORT}",
          "If another program holds it, ui says so and exits; --stop leaves it alone."),
         ("    --no-open", "optional", "With ui: start the dashboard without opening a browser. Default: off", None),
         ("    --stop", "optional", "With ui: stop the background dashboard. Default: off", None),
@@ -879,6 +973,8 @@ def run(opts: dict, pos: list[str]) -> int:
         return 0
     if cmd == "ui":
         return cmd_ui(opts)
+    if cmd == "status":
+        return cmd_status(opts["port"])
 
     store = Store()
 

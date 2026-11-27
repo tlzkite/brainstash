@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import sqlite3
 import sys
 import threading
@@ -158,6 +159,8 @@ class Handler(BaseHTTPRequestHandler):
                 "port": self.server.server_address[1],
                 "started_at": STARTED_AT,
                 "db": str(default_db_path()),
+                "python": platform.python_version(),
+                "python_path": sys.executable,
             })
         if path == "/api/state":
             return self._with_store(lambda store: None)
