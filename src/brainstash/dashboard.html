@@ -317,7 +317,8 @@ function tildify(p) { return p ? p.replace(/^\/home\/[^/]+/, "~") : ""; }
 function byId(id) { return S.projects.find(p => p.id === id); }
 
 // ---- server -------------------------------------------------------------
-const OFFLINE = "Cannot reach the dashboard server. Run: stash ui";
+// The hint names this page's port when it is not the default, so it restarts the right dashboard.
+const OFFLINE = "Cannot reach the dashboard server. Run: stash ui" + (location.port && location.port !== "8765" ? " --port " + location.port : "");
 // Read a response body as JSON; a non-JSON body (or none) becomes an error object.
 async function readJson(r) {
   try { return await r.json(); } catch (e) { return { error: `The server answered ${r.status} ${r.statusText}`.trim() }; }

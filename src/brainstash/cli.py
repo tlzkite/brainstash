@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__ as VERSION
-from .db import MAX_TITLE, Store, TaskError, clean_text, default_db_path, name_key, parse
+from .db import MAX_NAME, MAX_TITLE, Store, TaskError, clean_text, default_db_path, name_key, parse
 
 DEFAULT_PORT = 8765
 INBOX = "Inbox"
@@ -305,6 +305,49 @@ def parse_id(text: str) -> int:
     return n
 
 
+def edit_distance(a: str, b: str) -> int:
+    """Edits to turn a into b, counting a swap of two neighboring letters as one edit."""
+    d = [[i + j if i * j == 0 else 0 for j in range(len(b) + 1)] for i in range(len(a) + 1)]
+    for i in range(1, len(a) + 1):
+        for j in range(1, len(b) + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[len(a)][len(b)]
+
+
+def looks_like(key: str, target: str) -> bool:
+    """True if key is target, a typo of it, or a clear start of it (all casefolded)."""
+    if key == target:
+        return True
+    if target.startswith(key) and len(key) >= 0.4 * len(target):
+        return True
+    return edit_distance(key, target) <= (1 if len(key) <= 4 else 2)
+
+
+def near_matches(store: Store, word: str, skip_id: int | None = None) -> list[str]:
+    """Project names that `word` looks like a typo or a shortened form of.
+
+    `word` is compared with the whole name and with each word in it, so a typo of the
+    first word of "Home and garden", or the word "project" for "Side project", counts.
+    Words under three letters never match (too many false alarms), and neither do exact
+    whole-name matches or the project skip_id.
+    """
+    key = name_key(word)
+    if not 3 <= len(key) <= MAX_NAME:  # too short to judge, or too long to be any project's name
+        return []
+    hits = []
+    for r in store.db.execute("SELECT id, name, name_key FROM projects ORDER BY name").fetchall():
+        k = r["name_key"]
+        if k == key or r["id"] == skip_id:
+            continue
+        parts = [w for w in k.replace("-", " ").replace("_", " ").split() if len(w) >= 3]
+        if looks_like(key, k) or any(looks_like(key, w) for w in parts):
+            hits.append(r["name"])
+    return hits
+
+
 def each_id(args: list[str], action) -> int:
     """Run action(id) for every id, keep going past failures, and report them all at the end."""
     errors = []
@@ -526,6 +569,11 @@ def ping(port: int) -> bool:
     return server_info(port) is not None
 
 
+def port_flag(port: int) -> str:
+    """" --port N" when N is not the default, so a printed hint acts on the same dashboard."""
+    return "" if port == DEFAULT_PORT else f" --port {port}"
+
+
 def ui_status(port: int) -> int:
     info = server_info(port)
     say()
@@ -534,7 +582,7 @@ def ui_status(port: int) -> int:
             say(out(f"Port {port} is in use by another program, not a dashboard.", "yellow")
                 + out("  Pick another port with: stash ui --port N", "gray"))
         else:
-            say(out(f"No dashboard is running on port {port}.", "yellow") + out("  Start it with: stash ui", "gray"))
+            say(out(f"No dashboard is running on port {port}.", "yellow") + out(f"  Start it with: stash ui{port_flag(port)}", "gray"))
         return 1
     ok(f"Dashboard is running at http://127.0.0.1:{port}/")
     rows = [
@@ -548,7 +596,7 @@ def ui_status(port: int) -> int:
         if val is not None:
             say(f"  {out(f'{label:<{width}}', 'gray')}{val}")
     stop_label = "Stop it with:"
-    say(f"  {out(f'{stop_label:<{width}}', 'gray')}stash ui --stop")
+    say(f"  {out(f'{stop_label:<{width}}', 'gray')}stash ui --stop{port_flag(port)}")
     return 0
 
 
@@ -625,7 +673,7 @@ def cmd_ui(opts: dict) -> int:
     if opts["open"]:
         open_browser(url)
     ok(f"Dashboard running at {url}")
-    say(out("  It keeps running in the background. Stop it with: stash ui --stop", "gray"))
+    say(out(f"  It keeps running in the background. Stop it with: stash ui --stop{port_flag(port)}", "gray"))
     return 0
 
 
@@ -657,7 +705,7 @@ def help_text() -> str:
         ("rm ID [ID...]", "Delete tasks for good (alias: delete)"),
         ("today", "Daily tasks across every project and area"),
         ("projects", "List projects and areas with status (alias: p, ls)"),
-        ("rename [OLD] NEW", "Rename a project (OLD or -p NAME is an exact name); its folder link is kept"),
+        ("rename [OLD] NEW", "Rename a project; OLD (or -p NAME) is exact; a near miss stops"),
         ("link NAME", "Point an existing project (NAME is exact) at the current folder"),
         ("archive [NAME]", "Hide a project (NAME or -p NAME is exact) from the list; run again to restore"),
         ("wins [DAYS]", "What you finished lately (DAYS optional, default: 7)"),
@@ -913,8 +961,16 @@ def run(opts: dict, pos: list[str]) -> int:
         p, new = None, ""
         if len(args) >= 2 and not opts["project"]:
             hits = store.find_projects(args[0])
+            here = resolve_project(store, None, create=False)  # this folder's project, if any
             if hits and hits[0]["name_key"] == name_key(args[0]):
                 p, new = hits[0], " ".join(args[1:])
+            elif close := near_matches(store, args[0], skip_id=here["id"] if here else None):
+                # Probably a typo in OLD. Renaming this folder's project to all the words
+                # would succeed silently and do the wrong thing, so stop and ask instead.
+                names = ", ".join(f'"{n}"' for n in close)
+                hint = (f' To rename this folder\'s project instead, quote all the words as one name: '
+                        f'stash rename "{" ".join(args)}"') if here else ""
+                raise TaskError(f'No project named exactly "{args[0]}" (did you mean {names}?).{hint}')
         if p is None:
             p = resolve_project(store, opts["project"], create=False, exact=True)
             if not p:

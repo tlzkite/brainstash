@@ -245,8 +245,13 @@ def test_option_words_inside_task_text_are_text(db, project_dir, capsys):
 def test_rename_never_hits_a_partial_match(db, project_dir, capsys):
     db.create_project("self-care")
     run("add", "x")
-    assert run("rename", "self", "care") == 0
+    # "self" looks like the start of "self-care": stop and ask, rename nothing.
+    assert run("rename", "self", "care") == 1
+    assert 'did you mean "self-care"' in capsys.readouterr().err
     assert db.project_by_name("self-care", exact=True) is not None, "the other area is untouched"
+    assert db.project_by_path(str(project_dir.resolve()))["name"] == "myapp"
+    # Quoting makes it one new name for this folder's project.
+    assert run("rename", "self care") == 0
     assert db.project_by_path(str(project_dir.resolve()))["name"] == "self care"
     assert run("rename", "self-care", "Self", "Care", "Area") == 0
     assert db.project_by_name("Self Care Area", exact=True)
@@ -852,3 +857,78 @@ def test_full_disk_on_stdout_is_one_clean_error(tmp_path):
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 1
     assert "could not write the output" in r.stderr and "Traceback" not in r.stderr and "Exception ignored" not in r.stderr
+
+
+
+# ---- regressions: rename typos, port hints ----------------------------------
+
+def test_rename_typo_in_old_name_stops(db, project_dir, capsys):
+    db.create_project("Home")
+    db.create_project("House")
+    run("add", "x")
+    here = str(project_dir.resolve())
+    for typo in ("Hom", "Hmoe", "hous"):
+        assert run("rename", typo, "Home and garden") == 1, typo
+        err = capsys.readouterr().err
+        assert "did you mean" in err and "quote all the words as one name" in err, err
+    assert db.project_by_path(here)["name"] == "myapp", "nothing was renamed"
+    assert {r["name"] for r in db.db.execute("SELECT name FROM projects")} == {"Home", "House", "myapp"}
+
+
+def test_rename_with_unrelated_first_word_still_renames_this_project(db, project_dir, capsys):
+    db.create_project("Home")
+    run("add", "x")
+    assert run("rename", "My", "App") == 0
+    assert db.project_by_path(str(project_dir.resolve()))["name"] == "My App"
+
+
+def test_rename_exact_old_name_still_works(db, project_dir, capsys):
+    db.create_project("Home")
+    assert run("rename", "home", "Home", "and", "garden") == 0
+    assert db.project_by_name("Home and garden", exact=True) is not None
+
+
+def test_ui_hints_keep_a_non_default_port(db, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "port_busy", lambda port: False)
+    monkeypatch.setattr(cli, "server_info", lambda port: None)
+    assert run("ui", "--status", "--port", "18999") == 1
+    assert "Start it with: stash ui --port 18999" in capsys.readouterr().out
+    assert run("ui", "--status") == 1
+    out = capsys.readouterr().out
+    assert "Start it with: stash ui" in out and "--port" not in out, "no --port for the default"
+    info = {"app": "brainstash", "pid": 1, "started_at": "x", "version": "v", "db": "/tmp/t.db"}
+    monkeypatch.setattr(cli, "server_info", lambda port: info)
+    assert run("ui", "--status", "--port", "18999") == 0
+    assert "stash ui --stop --port 18999" in capsys.readouterr().out
+    monkeypatch.setattr(cli, "ping", lambda port: True)
+    assert run("ui", "--no-open", "--port", "18999") == 0
+    assert "Stop it with: stash ui --stop --port 18999" in capsys.readouterr().out
+
+
+def test_rename_typo_of_a_word_inside_a_longer_name_stops(db, project_dir, capsys):
+    db.create_project("Home and garden")
+    db.create_project("Side project")
+    run("add", "x")
+    for args in (("Hoem", "Yard"), ("Sdie", "project", "Yard"), ("project", "Yard")):
+        assert run("rename", *args) == 1, args
+        assert "did you mean" in capsys.readouterr().err
+    assert db.project_by_path(str(project_dir.resolve()))["name"] == "myapp"
+
+
+def test_rename_short_or_unrelated_words_are_not_near_misses(db, project_dir, capsys):
+    for name in ("Me", "Go", "X", "AI", "Newsletter"):
+        db.create_project(name)
+    run("add", "x")
+    here = str(project_dir.resolve())
+    for args, expected in ((("My", "App"), "My App"), (("A", "Thing"), "A Thing"),
+                           (("To", "Do"), "To Do"), (("New", "Thing"), "New Thing")):
+        assert run("rename", *args) == 0, args
+        assert db.project_by_path(here)["name"] == expected
+
+
+def test_rename_near_miss_outside_a_project_has_no_quote_hint(db, project_dir, monkeypatch, capsys):
+    db.create_project("Home")
+    monkeypatch.chdir(project_dir.parent.parent)  # the home folder: not a project
+    assert run("rename", "Hom", "Garden") == 1
+    err = capsys.readouterr().err
+    assert 'did you mean "Home"' in err and "quote" not in err

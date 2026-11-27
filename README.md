@@ -21,7 +21,7 @@ It was built for an ADHD brain, so the design rules are simple:
 
 ## Install
 
-Requires Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). There are no other
+Requires Python 3.14 or newer and [uv](https://docs.astral.sh/uv/). There are no other
 dependencies.
 
 ```
@@ -43,6 +43,39 @@ git clone https://github.com/tlzkite/brainstash
 cd brainstash
 uv tool install --editable .
 ```
+
+### Upgrade
+
+```
+uv tool upgrade brainstash
+```
+
+If you installed version 26.11.1 or earlier, that upgrade fails once with a Python
+version error, because brainstash now needs Python 3.14 or newer. Upgrade that one
+time with:
+
+```
+uv tool upgrade --python 3.14 brainstash
+```
+
+After that, the plain command works. `stash -v` shows the version you have. Your
+tasks are kept: they live in the data file (see Data below), not in the tool's
+install folder.
+
+### Uninstall
+
+Stop the dashboard first, since it keeps running in the background after an
+uninstall, then remove the tool:
+
+```
+stash ui --stop
+uv tool uninstall brainstash
+```
+
+Use `stash ui --stop --port N` if you started the dashboard on another port. This
+removes `stash` and `t` but keeps your tasks. To delete them too, remove the data
+folder, `~/.local/share/brainstash` (or wherever `BRAINSTASH_DB` points). If you set
+up the session-start hook described below, remove it from your settings as well.
 
 ## Quick start
 
@@ -81,9 +114,14 @@ stash add -- -v flag is broken     # -- when the text starts with a dash
 - Renaming: `stash rename My App` (or click the name in the dashboard) changes only
   the display name of this folder's project. The folder link stays. To rename another
   project, give its exact current name first: `stash rename Home "Home and garden"`
-  (quote a name that has spaces). With `-p`, every word is the new name:
-  `stash rename -p Home Home and garden`. If you move the folder, run
-  `stash link "My App"` inside the new location.
+  (quote a name that has spaces). If the first word looks like a typo or a shortened
+  form of another project's name, or of a word in it (archived projects included), such
+  as `stash rename Hom "Home and garden"`, stash stops and names the project it thinks
+  you meant instead of guessing. To rename this folder's project to all the words,
+  quote them as one name: `stash rename "Hom Home"`. Words under three letters never
+  count as a near miss.
+  With `-p`, every word is the new name: `stash rename -p Home Home and garden`. If you
+  move the folder, run `stash link "My App"` inside the new location.
 - Areas: projects with no folder, for everything that is not code, such as Home or
   Self-care. Use `-p NAME` with any command. Partial names work (they skip archived
   projects, which match only by exact name), and `stash add -p NAME` creates the area
@@ -174,7 +212,9 @@ misclick costs nothing. A daily check-off has no Undo; click it again to uncheck
 Changes made in the terminal show up within about 10 seconds.
 
 If the port is taken by another program, `stash ui` says so and exits; pick another
-with `--port N`. `stash ui --stop` never touches a program that is not the dashboard.
+with `--port N`. A dashboard started with `--port N` is checked and stopped with the
+same flag: `stash ui --status --port N` and `stash ui --stop --port N` (the hints stash
+prints include it). `stash ui --stop` never touches a program that is not the dashboard.
 
 Keyboard: `n` jumps to the add box on a project page and `g` goes to the overview
 (both are ignored while Cmd, Ctrl, or Alt is held). Tab reaches every control; press
