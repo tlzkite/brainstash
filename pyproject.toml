@@ -1,0 +1,46 @@
+[project]
+name = "brainstash"
+dynamic = ["version"]
+description = "A place to put things so your brain doesn't have to hold them: a terminal task tracker with a browser dashboard"
+readme = "README.md"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["tasks", "todo", "adhd", "cli", "productivity", "habits"]
+classifiers = [
+    "Environment :: Console",
+    "Environment :: Web Environment",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Topic :: Office/Business :: Scheduling",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/tlzkite/brainstash"
+Issues = "https://github.com/tlzkite/brainstash/issues"
+
+[project.scripts]
+stash = "brainstash.cli:main"
+t = "brainstash.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/brainstash/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/brainstash"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["docs/", "uv.lock"]

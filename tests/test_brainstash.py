@@ -1,0 +1,854 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import json
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+import pytest
+
+from brainstash import cli
+from brainstash.db import Store, TaskError
+from brainstash.server import Handler
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    path = tmp_path / "tasks.db"
+    monkeypatch.setenv("BRAINSTASH_DB", str(path))
+    monkeypatch.setenv("NO_COLOR", "1")
+    store = Store(path)
+    yield store
+    store.close()
+
+
+@pytest.fixture
+def project_dir(tmp_path, monkeypatch):
+    d = tmp_path / "home" / "code" / "myapp"
+    (d / "src").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(d)
+    return d
+
+
+def run(*args):
+    return cli.main(list(args))
+
+
+# ---- store ---------------------------------------------------------------
+
+def test_task_lifecycle_records_timestamps(db):
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "fix the door")
+    assert t["created_at"] and not t["started_at"] and not t["completed_at"]
+
+    t = db.set_percent(t["id"], 50)
+    assert t["percent"] == 50 and t["started_at"], "setting a percent also starts the task"
+
+    t = db.complete_task(t["id"])
+    assert t["percent"] == 100 and t["completed_at"]
+
+    t = db.reopen_task(t["id"])
+    assert t["completed_at"] is None and t["percent"] == 75
+
+
+def test_percent_100_completes(db):
+    p = db.create_project("Home")
+    t = db.set_percent(db.add_task(p["id"], "x")["id"], 100)
+    assert t["completed_at"]
+
+
+def test_daily_task_checks_in_for_today_only(db, frozen):
+    p = db.create_project("Self-care")
+    t = db.add_task(p["id"], "Take meds", daily=True)
+    db.complete_task(t["id"])
+    d = db.task_dict(db.task(t["id"]))
+    assert d["daily"] and d["done_today"] and d["last7"] == 1
+    assert d["completed_at"] is None, "daily tasks never close"
+    db.reopen_task(t["id"])
+    assert not db.task_dict(db.task(t["id"]))["done_today"]
+    with pytest.raises(TaskError):
+        db.set_percent(t["id"], 50)
+
+
+def test_rename_keeps_folder_link(db):
+    p = db.project_for_folder("/work/myapp")
+    p = db.rename_project(p["id"], "My App")
+    assert p["path"] == "/work/myapp"
+    assert db.project_by_path("/work/myapp")["name"] == "My App"
+
+
+def test_duplicate_and_partial_names(db):
+    db.create_project("Self-care")
+    db.create_project("Home")
+    with pytest.raises(TaskError):
+        db.create_project("self-care")
+    assert db.project_by_name("self")["name"] == "Self-care"
+    db.create_project("Homelab")
+    assert db.project_by_name("home")["name"] == "Home", "an exact match beats a prefix"
+    with pytest.raises(TaskError):
+        db.project_by_name("hom")
+
+
+def test_status_is_derived(db, frozen):
+    p = db.create_project("A")
+    assert db.summary(p)["status"] == "New"
+    t = db.add_task(p["id"], "x")
+    assert db.summary(p)["status"] == "Active"
+    db.complete_task(t["id"])
+    assert db.summary(p)["status"] == "Done"
+    db.set_archived(p["id"], True)
+    assert db.summary(db.project(p["id"]))["status"] == "Archived"
+
+
+def test_someday_is_left_out_of_progress(db):
+    p = db.create_project("A")
+    db.set_percent(db.add_task(p["id"], "half")["id"], 50)
+    db.toggle_someday(db.add_task(p["id"], "later")["id"])
+    s = db.summary(p)
+    assert s["progress"] == 50 and s["open"] == 1 and s["someday"] == 1
+
+
+def test_link_moves_an_empty_folder_project(db):
+    keep = db.create_project("Keeper")
+    db.project_for_folder("/new/place")
+    db.link_project(keep["id"], "/new/place")
+    assert db.project_by_path("/new/place")["id"] == keep["id"]
+
+
+# ---- cli -----------------------------------------------------------------
+
+def test_folder_becomes_project_and_subfolders_find_it(db, project_dir, monkeypatch, capsys):
+    assert run("add", "write", "tests") == 0
+    assert "Added task #1 to myapp" in capsys.readouterr().out
+    monkeypatch.chdir(project_dir / "src")
+    assert run() == 0
+    assert "write tests" in capsys.readouterr().out
+
+
+def test_home_folder_goes_to_inbox(db, project_dir, monkeypatch, capsys):
+    monkeypatch.chdir(project_dir.parent.parent)
+    run("add", "call the dentist")
+    assert "to Inbox" in capsys.readouterr().out
+
+
+def test_cli_errors_exit_nonzero(db, project_dir, capsys):
+    assert run("done", "42") == 1
+    assert "No task #42" in capsys.readouterr().err
+    assert run("--bogus") == 1
+
+
+def test_version_and_help(db, capsys):
+    assert run("-v") == 0
+    assert capsys.readouterr().out.startswith("\nstash ")
+    assert run("-h") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("\n") and "Getting started (in order)" in out and "optional" in out
+
+
+def test_context_hook_json(db, project_dir, capsys):
+    run("add", "ship it")
+    capsys.readouterr()
+    run("context", "--hook")
+    data = json.loads(capsys.readouterr().out)
+    assert "ship it" in data["hookSpecificOutput"]["additionalContext"]
+    assert "1 open" in data["systemMessage"]
+
+
+def test_context_is_silent_with_nothing_to_report(db, project_dir, capsys):
+    run("context", "--hook")
+    assert capsys.readouterr().out == ""
+
+
+# ---- server --------------------------------------------------------------
+
+@pytest.fixture
+def server(db):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    httpd.shutdown()
+    httpd.server_close()
+
+
+def post(url, body, header=True):
+    headers = {"Content-Type": "application/json"}
+    if header:
+        headers["X-Brainstash"] = "1"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers, method="POST")
+    with urllib.request.urlopen(req) as r:
+        return json.load(r)
+
+
+def test_server_actions(server, db):
+    p = db.create_project("Home")
+    state = post(server + "/api/action", {"op": "add", "project_id": p["id"], "title": "mow"})
+    home = next(x for x in state["projects"] if x["name"] == "Home")
+    assert home["open"] == 1 and home["tasks"][0]["title"] == "mow"
+
+
+def test_server_rejects_posts_without_header(server):
+    with pytest.raises(urllib.error.HTTPError) as e:
+        post(server + "/api/action", {"op": "create_area", "name": "x"}, header=False)
+    assert e.value.code == 403
+
+
+def test_server_refuses_to_run_directly(db, monkeypatch, capsys):
+    from brainstash import server as srv
+    monkeypatch.delenv("BRAINSTASH_SERVER_LAUNCH", raising=False)
+    assert srv.main([]) == 2
+    err = capsys.readouterr().err
+    assert "stash ui" in err and "\033[" not in err, "no color when stderr is not a terminal"
+    assert srv.main(["--color", "always"]) == 2
+    assert "\033[" in capsys.readouterr().err, "--color always forces color"
+
+
+def test_ui_status_when_running(server, capsys):
+    port = server.rsplit(":", 1)[1]
+    assert run("ui", "--status", "--port", port) == 0
+    out = capsys.readouterr().out
+    assert "Dashboard is running" in out and "  Process id    " in out and "  Stop it with: stash ui --stop" in out
+
+
+def test_ui_status_when_not_running(db, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "server_info", lambda port: None)  # no real port, so no race
+    monkeypatch.setattr(cli, "port_busy", lambda port: False)
+    assert run("ui", "--status", "--port", "8765") == 1
+    assert "No dashboard is running" in capsys.readouterr().out
+
+
+# ---- regressions ---------------------------------------------------------
+
+def raw(url, data: bytes | None = None, headers: dict | None = None, method="POST"):
+    """Send a request as-is; return (status, parsed JSON body)."""
+    h = {"X-Brainstash": "1", "Content-Type": "application/json", **(headers or {})}
+    req = urllib.request.Request(url, data=data, headers=h, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, json.load(e)
+
+
+def test_option_words_inside_task_text_are_text(db, project_dir, capsys):
+    assert run("add", "use", "the", "-p", "flag", "-d", "in", "docs") == 0
+    assert run("add", "try", "-h") == 0
+    assert run("add", "-p", "self-care", "-d", "Take", "meds") == 0, "options before the text still work"
+    titles = {t["title"]: t for p in db.projects() for t in db.tasks(p["id"])}
+    assert "use the -p flag -d in docs" in titles and "try -h" in titles
+    assert titles["Take meds"]["daily"]
+    assert [p["name"] for p in db.projects() if p["name"].lower() == "flag"] == []
+    assert run("edit", "1", "mention", "-x") == 0
+    assert db.task(1)["title"] == "mention -x"
+
+
+def test_rename_never_hits_a_partial_match(db, project_dir, capsys):
+    db.create_project("self-care")
+    run("add", "x")
+    assert run("rename", "self", "care") == 0
+    assert db.project_by_name("self-care", exact=True) is not None, "the other area is untouched"
+    assert db.project_by_path(str(project_dir.resolve()))["name"] == "self care"
+    assert run("rename", "self-care", "Self", "Care", "Area") == 0
+    assert db.project_by_name("Self Care Area", exact=True)
+
+
+def test_destructive_project_commands_need_exact_names(db, project_dir, capsys):
+    db.create_project("Homelab")
+    assert run("archive", "home") == 1
+    assert "did you mean" in capsys.readouterr().err
+    assert not db.project_by_name("Homelab")["archived_at"]
+    assert run("link", "home") == 1
+    assert run("archive", "homelab") == 0
+    assert run("mv", "1", "") == 1
+
+
+def test_bad_numbers_are_clean_errors(db, project_dir, capsys):
+    run("add", "x")
+    for args in (["\u00b2"], ["99999999999999999999"], ["wins", "99999999999"], ["wins", "-3"],
+                 ["wins", "abc"], ["1", "50", "extra"], ["1", "\u00b2"]):
+        assert run(*args) == 1, args
+        assert "Traceback" not in capsys.readouterr().err
+    assert run("1", "50%") == 0
+
+
+def test_multi_id_commands_keep_going(db, project_dir, capsys):
+    for w in "abc":
+        run("add", w)
+    capsys.readouterr()
+    assert run("done", "1", "999", "3") == 1
+    err = capsys.readouterr().err
+    assert "No task #999" in err and "1 of 3 tasks failed" in err
+    assert db.task(1)["completed_at"] and db.task(3)["completed_at"]
+
+
+def test_reopen_on_open_task_is_an_error(db):
+    p = db.create_project("A")
+    t = db.add_task(p["id"], "x")
+    with pytest.raises(TaskError, match="not done"):
+        db.reopen_task(t["id"])
+    d = db.add_task(p["id"], "daily", daily=True)
+    with pytest.raises(TaskError, match="not checked off"):
+        db.reopen_task(d["id"])
+
+
+def test_help_does_not_create_the_data_file(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "nowhere" / "tasks.db"
+    monkeypatch.setenv("BRAINSTASH_DB", str(path))
+    assert run("--help") == 0
+    assert not path.parent.exists()
+
+
+def test_database_errors_are_clean(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRAINSTASH_DB", str(tmp_path))  # a directory, not a file
+    assert run("today") == 1
+    err = capsys.readouterr().err
+    assert "database problem" in err and "Traceback" not in err
+
+
+def test_force_color_zero_means_off(monkeypatch):
+    import io
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "0")
+    assert not cli.color_enabled("auto", io.StringIO())
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert cli.color_enabled("auto", io.StringIO())
+
+
+def test_concurrent_adds_in_a_new_folder(tmp_path, project_dir):
+    path = tmp_path / "race.db"
+    Store(path).close()
+    errors = []
+
+    def worker():
+        s = Store(path)
+        try:
+            s.project_for_folder(str(project_dir))
+            s.area("Inbox")
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+        finally:
+            s.close()
+
+    threads = [threading.Thread(target=worker) for _ in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    s = Store(path)
+    assert len(s.db.execute("SELECT * FROM projects").fetchall()) == 2
+    s.close()
+
+
+def test_schema_upgrade_dedupes_names_and_sets_version(tmp_path):
+    import sqlite3
+    from brainstash.db import SCHEMA, SCHEMA_VERSION
+    path = tmp_path / "old.db"
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    old.execute("INSERT INTO projects (name, created_at) VALUES ('Home', '2026-01-01 00:00:00')")
+    old.execute("INSERT INTO projects (name, created_at) VALUES ('home', '2026-01-01 00:00:00')")
+    old.commit()
+    old.close()
+    s = Store(path)
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert sorted(r["name"] for r in s.db.execute("SELECT name FROM projects")) == ["Home", "home-2"]
+    with pytest.raises(sqlite3.IntegrityError):
+        s.db.execute("INSERT INTO projects (name, name_key, created_at) VALUES ('HOME', 'home', 'x')")
+    s.close()
+
+
+def test_newer_schema_is_refused(tmp_path):
+    import sqlite3
+    path = tmp_path / "new.db"
+    c = sqlite3.connect(path)
+    c.execute("PRAGMA user_version = 99")
+    c.close()
+    with pytest.raises(TaskError, match="newer brainstash"):
+        Store(path)
+
+
+def test_text_length_limits(db):
+    p = db.create_project("A")
+    with pytest.raises(TaskError, match="too long"):
+        db.add_task(p["id"], "x" * 5000)
+    with pytest.raises(TaskError, match="too long"):
+        db.create_project("y" * 500)
+
+
+def test_server_serves_the_page(server):
+    with urllib.request.urlopen(server + "/") as r:
+        assert r.status == 200 and b"<html" in r.read().lower()
+
+
+def test_server_rejects_foreign_host(server):
+    status, body = raw(server + "/api/state", headers={"Host": "evil.example"}, method="GET")
+    assert status == 403
+
+
+def test_server_malformed_requests_get_json_errors(server, db):
+    url = server + "/api/action"
+    assert raw(url, b"[]")[0] == 400
+    assert raw(url, b"null")[0] == 400
+    assert raw(url, b"{not json")[0] == 400
+    assert raw(url, b"{}", headers={"Content-Length": "abc"})[0] == 400
+    assert raw(url, b"{}", headers={"Content-Length": "-1"})[0] == 400
+    assert raw(url, b"x" * 70000)[0] == 413
+    status, body = raw(url, json.dumps({"op": "add", "project_id": 999, "title": "x"}).encode())
+    assert status == 400 and "No project" in body["error"]
+    status, body = raw(server + "/api/action", None, method="PUT")
+    assert status == 501 and "error" in body
+
+
+def test_server_is_strict_about_types(server, db):
+    p = db.create_project("Home")
+    url = server + "/api/action"
+    status, _ = raw(url, json.dumps({"op": "add", "project_id": p["id"], "title": "x", "daily": "false"}).encode())
+    assert status == 400 and db.tasks(p["id"]) == []
+    status, _ = raw(url, json.dumps({"op": "archive_project", "project_id": p["id"], "archived": "false"}).encode())
+    assert status == 400 and not db.project(p["id"])["archived_at"]
+    status, _ = raw(url, json.dumps({"op": "add", "project_id": str(p["id"]), "title": "x"}).encode())
+    assert status == 400
+
+
+def test_ui_stop_stops_the_server(db, capsys):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+
+    def serve():
+        httpd.serve_forever()
+        httpd.server_close()  # close the socket as soon as shutdown runs, like the real server
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    port = str(httpd.server_address[1])
+    assert run("ui", "--stop", "--port", port) == 0
+    assert "Dashboard stopped." in capsys.readouterr().out
+    thread.join(2)
+    assert not thread.is_alive()
+
+
+def test_ui_stop_reports_failure(db, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "ping", lambda port: True)
+    monkeypatch.setattr(cli, "server_info", lambda port: {"pid": 4242})
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    assert run("ui", "--stop", "--port", "1") == 1
+    assert "still running" in capsys.readouterr().err
+
+
+# ---- regressions: names, text, server limits ------------------------------
+
+def test_names_are_unique_across_unicode_case(db):
+    db.create_project("\u00fcber")
+    with pytest.raises(TaskError, match="already exists"):
+        db.create_project("\u00dcBER")
+    db.create_project("Stra\u00dfe")
+    with pytest.raises(TaskError, match="already exists"):
+        db.create_project("STRASSE")
+    other = db.create_project("foo")
+    with pytest.raises(TaskError, match="already exists"):
+        db.rename_project(other["id"], "\u00dcBER")
+    assert db.project_by_name("\u00dcBER", exact=True)["name"] == "\u00fcber"
+
+
+def test_undecodable_text_is_rejected_before_any_write(db, project_dir, capsys):
+    assert run("add", "-p", "x", "caf\udcff") == 1
+    err = capsys.readouterr().err
+    assert "not valid text" in err and "Traceback" not in err
+    assert db.project_by_name("x") is None, "the area must not be created when the text is bad"
+
+
+def test_control_characters_and_newlines_are_folded(db):
+    p = db.create_project("A")
+    assert db.add_task(p["id"], "line one\nline two\t\x07end")["title"] == "line one line two end"
+
+
+def test_writes_nest_inside_one_transaction(db):
+    p = db.create_project("A")
+    t = db.add_task(p["id"], "x")
+    assert db.set_percent(t["id"], 100)["completed_at"], "set_percent(100) calls complete_task inside its lock"
+    assert not db.db.in_transaction
+
+
+def test_link_refuses_a_folder_whose_project_has_tasks(db):
+    keep = db.create_project("Keeper")
+    other = db.project_for_folder("/busy")
+    db.add_task(other["id"], "real work")
+    with pytest.raises(TaskError, match="has tasks"):
+        db.link_project(keep["id"], "/busy")
+    assert db.tasks(other["id"]), "nothing was deleted"
+
+
+def test_wins_counts_calendar_days(db, frozen):
+    from datetime import timedelta
+    p = db.create_project("A")
+    for i in range(8):
+        t = db.add_task(p["id"], f"t{i}")
+        day = (frozen.date() - timedelta(days=i)).isoformat()
+        db.db.execute("UPDATE tasks SET completed_at = ?, started_at = ?, created_at = ? WHERE id = ?",
+                      (day + " 00:00:01", day + " 00:00:01", day + " 00:00:01", t["id"]))
+    db.db.commit()
+    w = db.wins(7)
+    assert w["active_days"] == 7 and len(w["tasks"]) == 7
+
+
+def test_empty_project_option_is_an_error(db, project_dir, capsys):
+    assert run("add", "-p", "", "hello") == 1
+    assert run("add", "--project=  ", "hello") == 1
+    assert "needs a value" in capsys.readouterr().err
+    assert db.projects() == []
+
+
+def test_edit_text_may_look_like_an_option(db, project_dir, capsys):
+    run("add", "x")
+    assert run("edit", "1", "-v") == 0
+    assert db.task(1)["title"] == "-v"
+
+
+def test_blank_folder_name_gets_a_usable_project_name(db):
+    assert db.project_for_folder("/tmp/   ")["name"] == "folder"
+
+
+def test_help_and_ui_work_without_a_data_file(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("BRAINSTASH_DB", "/proc/nope/x.db")
+    assert run("help") == 0
+    monkeypatch.setattr(cli, "server_info", lambda port: None)
+    monkeypatch.setattr(cli, "port_busy", lambda port: False)
+    assert run("ui", "--status") == 1
+    assert "No dashboard is running" in capsys.readouterr().out
+
+
+def test_partial_names_skip_archived_projects(db, project_dir, capsys):
+    hidden = db.create_project("foobar")
+    db.set_archived(hidden["id"], True)
+    assert run("add", "-p", "foo", "new work") == 0
+    assert db.tasks(hidden["id"]) == []
+    assert db.project_by_name("foo", exact=True) is not None
+    assert db.project_by_name("foobar", exact=True)["id"] == hidden["id"], "exact names still find archived ones"
+
+
+def test_unexpected_errors_are_one_line(db, monkeypatch, capsys):
+    def boom(opts, pos):
+        raise RuntimeError("kaboom")
+    monkeypatch.setattr(cli, "run", boom)
+    assert run("today") == 1
+    err = capsys.readouterr().err
+    assert "unexpected RuntimeError: kaboom" in err and "Traceback" not in err
+
+
+def test_server_more_malformed_requests(server, db):
+    url = server + "/api/action"
+    assert raw(url, b"[" * 60000 + b"]" * 60000)[0] in (400, 413)
+    assert raw(url, b"[" * 30000)[0] == 400, "deep nesting under the size cap"
+    status, body = raw(url, json.dumps({"op": "done", "id": 10**30}).encode())
+    assert status == 400 and "whole number" in body["error"]
+    status, body = raw(url, json.dumps({"op": "bogus"}).encode())
+    assert status == 400 and "Unknown action" in body["error"]
+
+
+def test_server_frees_a_stalled_request(server, monkeypatch):
+    import socket
+    import time
+    monkeypatch.setattr(Handler, "timeout", 1)
+    host, port = server.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as s:
+        s.sendall(b"POST /api/action HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Brainstash: 1\r\nContent-Length: 100\r\n\r\n{")
+        start = time.monotonic()
+        reply = b""
+        while chunk := s.recv(4096):  # the server closes the connection after its reply
+            reply += chunk
+        assert time.monotonic() - start < 8
+    assert reply.startswith(b"HTTP/1.0 408"), reply
+    assert b'"error"' in reply, "the 408 has a JSON body"
+
+
+def test_server_forbids_framing(server):
+    with urllib.request.urlopen(server + "/") as r:
+        assert r.headers["X-Frame-Options"] == "DENY"
+        assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+
+
+def test_server_main_rejects_a_bad_port(monkeypatch, capsys):
+    from brainstash import server as srv
+    monkeypatch.setenv("BRAINSTASH_SERVER_LAUNCH", "1")
+    assert srv.main(["--port"]) == 2
+    assert srv.main(["--port", "abc"]) == 2
+    assert "--port needs a number" in capsys.readouterr().err
+
+
+# ---- regressions: folders, ports, numbers, pipes --------------------------
+
+def test_project_option_is_exact_for_archive_and_rename(db, project_dir, capsys):
+    db.create_project("Homelab")
+    assert run("archive", "-p", "home") == 1
+    assert run("rename", "-p", "home", "Lab") == 1
+    assert "did you mean" in capsys.readouterr().err
+    p = db.project_by_name("Homelab", exact=True)
+    assert p["name"] == "Homelab" and not p["archived_at"]
+    assert run("archive", "-p", "homelab") == 0
+
+
+def test_folder_with_undecodable_name_uses_inbox(db, tmp_path, monkeypatch, capsys):
+    import os
+    bad = os.path.join(os.fsencode(str(tmp_path)), b"bad\xff")
+    os.mkdir(bad)
+    monkeypatch.chdir(bad)
+    assert run("add", "x") == 0
+    assert "to Inbox" in capsys.readouterr().out
+    assert run() == 0
+    assert run("context", "--hook") == 0
+    assert run("link", "Inbox") == 1
+    assert "not valid text" in capsys.readouterr().err
+
+
+def test_git_repo_at_home_does_not_swallow_folders(db, project_dir, capsys):
+    import shutil
+    import subprocess
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+    home = project_dir.parent.parent
+    subprocess.run(["git", "init", "-q", str(home)], check=True)
+    assert run("add", "hello") == 0
+    assert "to myapp" in capsys.readouterr().out
+
+
+def test_restore_puts_a_task_back_exactly(db):
+    p = db.create_project("A")
+    fresh = db.add_task(p["id"], "never started")
+    db.complete_task(fresh["id"])
+    t = db.restore_task(fresh["id"], 0, None, False)
+    assert t["percent"] == 0 and t["started_at"] is None and t["completed_at"] is None
+    half = db.set_percent(db.add_task(p["id"], "half")["id"], 40)
+    db.complete_task(half["id"])
+    t = db.restore_task(half["id"], 40, half["started_at"], False)
+    assert t["percent"] == 40 and t["started_at"] == half["started_at"]
+    with pytest.raises(TaskError):
+        db.restore_task(half["id"], 100, None, False)
+    with pytest.raises(TaskError):
+        db.restore_task(half["id"], 10, "yesterday", False)
+
+
+def test_server_restore_action(server, db):
+    p = db.create_project("A")
+    t = db.add_task(p["id"], "x")
+    db.complete_task(t["id"])
+    status, state = raw(server + "/api/action", json.dumps(
+        {"op": "restore", "id": t["id"], "value": 0, "started_at": None, "someday": False}).encode())
+    assert status == 200
+    task = state["projects"][0]["tasks"][0]
+    assert task["percent"] == 0 and task["started_at"] is None and task["completed_at"] is None
+    status, _ = raw(server + "/api/action", json.dumps(
+        {"op": "restore", "id": t["id"], "value": 0, "started_at": 5, "someday": False}).encode())
+    assert status == 400
+
+
+@pytest.fixture
+def junk_port():
+    """A port held by something that is not a dashboard: it answers with garbage."""
+    import socket
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen()
+    stop = threading.Event()
+
+    def answer():
+        srv.settimeout(0.2)
+        while not stop.is_set():
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                continue
+            with c:
+                c.sendall(b"garbage\r\n\r\n")
+    thread = threading.Thread(target=answer, daemon=True)
+    thread.start()
+    yield str(srv.getsockname()[1])
+    stop.set()
+    thread.join(1)
+    srv.close()
+
+
+def test_ui_commands_on_a_port_used_by_another_program(db, junk_port, capsys):
+    assert run("ui", "--status", "--port", junk_port) == 1
+    assert "in use by another program" in capsys.readouterr().out
+    assert run("ui", "--stop", "--port", junk_port) == 0
+    assert "nothing was stopped" in capsys.readouterr().err
+    assert run("ui", "--no-open", "--port", junk_port) == 1
+    err = capsys.readouterr().err
+    assert "in use by another program" in err and "unexpected" not in err
+
+
+def test_very_long_numbers_get_normal_errors(db, project_dir, capsys):
+    long = "9" * 5000
+    for args in ([long], ["wins", long], ["1", long]):
+        assert run(*args) == 1
+        err = capsys.readouterr().err
+        assert "unexpected" not in err and "Traceback" not in err
+
+
+def test_daily_tasks_cannot_go_to_someday(db):
+    p = db.create_project("A")
+    d = db.add_task(p["id"], "pills", daily=True)
+    with pytest.raises(TaskError, match="daily"):
+        db.toggle_someday(d["id"])
+
+
+def test_closed_pipe_is_quiet(tmp_path):
+    import os
+    import subprocess
+    import sys
+    path = tmp_path / "pipe.db"
+    store = Store(path)
+    p = store.create_project("A")
+    # Several hundred KB of output, far more than a pipe holds; one transaction keeps it fast.
+    store.db.executemany(
+        "INSERT INTO tasks (project_id, title, created_at) VALUES (?, ?, '2026-01-01 00:00:00')",
+        [(p["id"], f"task {i} " + "x" * 80) for i in range(3000)],
+    )
+    store.db.commit()
+    store.close()
+    env = {**os.environ, "BRAINSTASH_DB": str(path), "NO_COLOR": "1", "COLUMNS": "200"}
+    r = subprocess.run(f"{sys.executable} -m brainstash.cli -p A | head -1", shell=True, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0
+    assert "Broken pipe" not in r.stderr and "Traceback" not in r.stderr and "error" not in r.stderr, r.stderr
+
+
+# ---- regressions: rename -p, git paths, restore, closed output -----------
+
+def test_rename_with_project_option_ignores_other_project_names(db, project_dir, capsys):
+    db.create_project("Gardening")
+    db.create_project("Alpha")
+    assert run("rename", "-p", "Gardening", "Alpha", "Beta") == 0
+    assert db.project_by_name("Alpha Beta", exact=True) is not None
+    assert db.project_by_name("Alpha", exact=True) is not None, "the other project is untouched"
+
+
+def test_git_repo_with_undecodable_path_uses_inbox(db, tmp_path, monkeypatch, capsys):
+    import os
+    import shutil
+    import subprocess
+    if not shutil.which("git"):
+        pytest.skip("git is not installed")
+    repo = os.path.join(os.fsencode(str(tmp_path)), b"repo\xfe")
+    inner = os.path.join(repo, b"inner")
+    os.makedirs(inner)
+    subprocess.run([b"git", b"init", b"-q", repo], check=True)
+    monkeypatch.chdir(inner)
+    assert run("add", "x") == 0
+    assert "to Inbox" in capsys.readouterr().out
+    assert run("context", "--hook") == 0
+    err = capsys.readouterr().err
+    assert "unexpected" not in err
+
+
+def test_leading_zeros_in_numbers(db, project_dir, capsys):
+    run("add", "x")
+    assert run("0" * 5000 + "1") == 0, "a very long but small id is still task #1"
+    assert run("1", "0050") == 0 and db.task(1)["percent"] == 50
+    assert run("wins", "0007") == 0
+    assert run("done", "9" * 30, "0" * 5000 + "1") == 1
+    err = capsys.readouterr().err
+    assert "unexpected" not in err and "1 of 2 tasks failed" in err
+    assert db.task(1)["completed_at"], "the good id is still done"
+
+
+def test_daily_task_parked_by_old_data_can_come_back(db):
+    p = db.create_project("A")
+    d = db.add_task(p["id"], "pills", daily=True)
+    db.db.execute("UPDATE tasks SET someday = 1 WHERE id = ?", (d["id"],))
+    db.db.commit()
+    assert not db.toggle_someday(d["id"])["someday"]
+    with pytest.raises(TaskError):
+        db.toggle_someday(d["id"])
+
+
+def test_closed_pipe_does_not_stop_the_work(tmp_path):
+    import os
+    import subprocess
+    import sys
+    path = tmp_path / "pipe.db"
+    store = Store(path)
+    p = store.create_project("A")
+    store.db.executemany(
+        "INSERT INTO tasks (project_id, title, created_at) VALUES (?, ?, '2026-01-01 00:00:00')",
+        [(p["id"], f"task {i} " + "x" * 1900) for i in range(150)],  # about 300 KB of "Done:" lines
+    )
+    store.db.commit()
+    store.close()
+    env = {**os.environ, "BRAINSTASH_DB": str(path), "NO_COLOR": "1"}
+    ids = " ".join(str(i) for i in range(1, 151))
+    r = subprocess.run(f"{sys.executable} -m brainstash.cli done {ids} | head -1", shell=True, env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0 and r.stderr == "", r.stderr
+    check = Store(path)
+    left = check.db.execute("SELECT count(*) FROM tasks WHERE completed_at IS NULL").fetchone()[0]
+    check.close()
+    assert left == 0, f"{left} tasks were left undone after the reader went away"
+
+
+def test_restore_rejects_bad_input(db, frozen):
+    p = db.create_project("A")
+    t = db.add_task(p["id"], "x")
+    db.complete_task(t["id"])
+    for args in ((50.5, "2026-06-15 10:00:00", False), (True, None, False), (0, "", False),
+                 (10, None, False), (10, "2026-06-16 10:00:00", False), (0, None, "yes"), ("5", None, False)):
+        with pytest.raises(TaskError):
+            db.restore_task(t["id"], *args)
+    open_task = db.add_task(p["id"], "still open")
+    with pytest.raises(TaskError, match="not done"):
+        db.restore_task(open_task["id"], 0, None, False)
+    assert db.restore_task(t["id"], 10, "2026-06-15 10:00:00", True)["someday"] == 1
+
+
+def test_restore_requires_the_exact_time_layout(db, frozen):
+    p = db.create_project("A")
+    t = db.add_task(p["id"], "x")
+    db.complete_task(t["id"])
+    for ts in ("2026-1-1 0:0:0", "2026-01-01   00:00:00", "2026-01-01\t00:00:00", "0001-01-01 00:00:00"):
+        with pytest.raises(TaskError, match="must look like"):
+            db.restore_task(t["id"], 10, ts, False)
+    d = db.add_task(p["id"], "pills", daily=True)
+    db.complete_task(d["id"])
+    with pytest.raises(TaskError, match="daily"):
+        db.restore_task(d["id"], 0, None, False)
+
+
+def test_wins_with_thousands_of_leading_zeros(db, project_dir, capsys):
+    assert run("wins", "0" * 5000 + "7") == 0
+    assert "Last 7 days" in capsys.readouterr().out
+
+
+def test_closed_stdout_is_not_an_error(tmp_path):
+    import os
+    import subprocess
+    import sys
+    # No NO_COLOR here: color detection itself must cope with a closed stdout.
+    env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "FORCE_COLOR")}
+    env["BRAINSTASH_DB"] = str(tmp_path / "c.db")
+    r = subprocess.run(f"{sys.executable} -m brainstash.cli add -p A hello >&-", shell=True, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and "unexpected" not in r.stderr and "Traceback" not in r.stderr, r.stderr
+    store = Store(tmp_path / "c.db")
+    assert store.db.execute("SELECT title FROM tasks").fetchone()[0] == "hello"
+    store.close()
+
+
+def test_parked_daily_task_is_not_counted_as_hidden(db):
+    p = db.create_project("A")
+    d = db.add_task(p["id"], "pills", daily=True)
+    db.db.execute("UPDATE tasks SET someday = 1 WHERE id = ?", (d["id"],))
+    db.db.commit()
+    assert db.summary(p)["someday"] == 0
+
+
+def test_full_disk_on_stdout_is_one_clean_error(tmp_path):
+    import os
+    import subprocess
+    import sys
+    if not os.path.exists("/dev/full"):
+        pytest.skip("no /dev/full on this system")
+    env = {**os.environ, "BRAINSTASH_DB": str(tmp_path / "f.db"), "NO_COLOR": "1"}
+    r = subprocess.run(f"{sys.executable} -m brainstash.cli add -p A hello >/dev/full", shell=True, env=env,
+                       capture_output=True, text=True, timeout=60)
+    assert r.returncode == 1
+    assert "could not write the output" in r.stderr and "Traceback" not in r.stderr and "Exception ignored" not in r.stderr
