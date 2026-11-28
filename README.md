@@ -17,7 +17,7 @@ It was built for an ADHD brain, so the design rules are simple:
 
 ![Overview in light mode](docs/overview-light.png)
 
-![A project in dark mode](docs/project-dark.png)
+![A project in dark mode, with a task's menu open](docs/project-dark.png)
 
 ## Install
 
@@ -236,7 +236,7 @@ was finished once. A daily check-off has no Undo; click it again to uncheck. Cha
 made in the terminal show up within about 10 seconds.
 
 The header shows the version of the running dashboard, for example
-`brainstash (v26.11.7)`. If `stash ui` finds a dashboard from a different version
+`brainstash (v26.11.8)`. If `stash ui` finds a dashboard from a different version
 still running (say, after an upgrade), it restarts it on the installed version, and
 `stash ui --status` warns about the mismatch. A dashboard already on this version is
 left running; `stash ui --restart` stops it and starts it again (useful with an

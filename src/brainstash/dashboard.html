@@ -485,7 +485,7 @@ function renderNav() {
     el("div", { class: "nav-label" }, "Areas"),
     areas.map(navItem),
     el("div", { class: "new-area" }, input, el("button", { class: "btn small", "data-key": "new-area-add", onclick: () => addArea(input) }, "Add")),
-    leftoverLines(areaBox).length ? el("div", { class: "leftovers nav-leftovers" }, leftoverLines(areaBox)) : null,
+    leftoverLines(areaBox).length ? el("div", { class: "leftovers nav-leftovers" }, leftoverLines(areaBox)) : [],  // replaceChildren would print null as text
     el("label", { class: "toggle-archived" },
       el("input", { type: "checkbox", checked: showArchived, "data-key": "show-archived", onchange: e => { showArchived = e.target.checked; render(); } }),
       "Show archived"),
