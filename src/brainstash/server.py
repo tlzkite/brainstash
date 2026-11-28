@@ -9,6 +9,7 @@ import platform
 import sqlite3
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 
@@ -48,8 +49,104 @@ def text(a: dict, key: str) -> str:
     return v
 
 
-TASK_OPS = {"start", "percent", "done", "reopen", "restore", "edit", "delete", "someday", "move"}
+TASK_OPS = {"start", "unstart", "undo_unstart", "percent", "done", "reopen", "restore", "edit", "delete", "someday", "move"}
+
+# What each task looked like in the database just before the dashboard marked it done, so
+# Undo restores that, not the page's copy, which can be a few seconds behind the terminal.
+# Kept in memory only: after a restart, Undo falls back to the values the page sends.
+UNDO: dict[int, dict] = {}
+UNDO_LOCK = threading.Lock()
+UNDO_LIMIT = 500
 PROJECT_OPS = {"add", "rename_project", "archive_project", "create_area"}
+
+# Ids of adds already saved, with when. The page sends the same id again when it retries an
+# add whose reply never arrived, so a dropped connection cannot add a task or area twice.
+# An id counts for ADDED_TTL seconds and only for the same op. In memory only, like UNDO:
+# a retry that comes after a dashboard restart is not recognized.
+ADDED: dict[str, float] = {}
+ADDED_LOCK = threading.Lock()  # held across the check and the add, so two retries cannot both add
+ADDED_LIMIT = 500
+ADDED_TTL = 15 * 60
+
+
+def add_once(a: dict, add) -> None:
+    rid = a.get("request_id")
+    if rid is None:
+        return add()
+    if not isinstance(rid, str) or not 0 < len(rid) <= 100:
+        raise BadRequest('"request_id" must be a string of 1 to 100 characters')
+    key = f"{a.get('op')}:{rid}"
+    with ADDED_LOCK:
+        now_s = time.monotonic()
+        while ADDED and (len(ADDED) > ADDED_LIMIT or now_s - next(iter(ADDED.values())) > ADDED_TTL):
+            ADDED.pop(next(iter(ADDED)))  # oldest first: ids go in in time order
+        if key in ADDED:
+            return  # saved already; the reply to the first try was lost
+        add()
+        ADDED[key] = now_s
+
+
+def mark_done(store: Store, tid: int) -> None:
+    """Mark a task done, remembering its state from the same database transaction."""
+    with store._write():
+        t = store.task(tid)
+        store.complete_task(tid)
+        after = store.task(tid)
+    if t["repeat"] or t["completed_at"]:
+        return  # a daily check-in, or already done: there is no earlier state to undo to
+    with UNDO_LOCK:
+        UNDO.pop(tid, None)  # re-insert, so the newest record is the last one evicted
+        UNDO[tid] = {"percent": t["percent"], "started_at": t["started_at"], "someday": bool(t["someday"]),
+                     "completed_at": after["completed_at"]}
+        while len(UNDO) > UNDO_LIMIT:
+            UNDO.pop(next(iter(UNDO)))
+
+
+# The start time and percent each task had before the dashboard set it back to not started,
+# so its Undo can put the exact time back. In memory only, like UNDO.
+UNSTARTED: dict[int, dict] = {}
+
+
+def mark_unstarted(store: Store, tid: int) -> None:
+    before, _ = store.unstart_task(tid)
+    with UNDO_LOCK:
+        UNSTARTED.pop(tid, None)
+        UNSTARTED[tid] = {"started_at": before["started_at"], "percent": before["percent"]}
+        while len(UNSTARTED) > UNDO_LIMIT:
+            UNSTARTED.pop(next(iter(UNSTARTED)))
+
+
+def undo_unstart(store: Store, tid: int) -> None:
+    with UNDO_LOCK:
+        saved = UNSTARTED.pop(tid, None)
+    if not saved:
+        raise TaskError(f"Nothing to undo for #{tid}")
+    # A start and unstart again from the terminal in between leave the task looking the same,
+    # so that case is not detected; tasks have no change marker to tell it apart.
+    store.restore_start(tid, saved["started_at"], saved["percent"])
+
+
+def undo_done(store: Store, tid: int, a: dict) -> None:
+    """Undo a done: from the server's own record when it has one, else from the page's values."""
+    with UNDO_LOCK:
+        saved = UNDO.get(tid)
+    if saved:
+        with UNDO_LOCK:
+            UNDO.pop(tid, None)
+        # Check and restore in one transaction, so a terminal change cannot slip in between.
+        # Done times have one-second resolution, so a reopen and finish again from the
+        # terminal within the same second as the dashboard's done is not detected.
+        with store._write():
+            t = store.task(tid)
+            if t["completed_at"] != saved["completed_at"]:
+                # Reopened or finished again since (from the terminal, say): that newer change stands.
+                raise TaskError(f"#{tid} changed after it was marked done, so there is nothing to undo")
+            store.restore_task(tid, saved["percent"], saved["started_at"], saved["someday"])
+        return
+    started = a.get("started_at")
+    if started is not None and not isinstance(started, str):
+        raise BadRequest('"started_at" must be a string or null')
+    store.restore_task(tid, num(a, "value"), started, flag(a, "someday"))
 
 
 def do_action(store: Store, a: dict) -> None:
@@ -58,20 +155,22 @@ def do_action(store: Store, a: dict) -> None:
         raise BadRequest(f"Unknown action {op!r}")
     tid = num(a, "id") if op in TASK_OPS else 0
     if op == "add":
-        store.add_task(num(a, "project_id"), text(a, "title"), flag(a, "daily"))
+        project_id, title, daily = num(a, "project_id"), text(a, "title"), flag(a, "daily")
+        add_once(a, lambda: store.add_task(project_id, title, daily))
     elif op == "start":
         store.start_task(tid)
+    elif op == "unstart":
+        mark_unstarted(store, tid)
+    elif op == "undo_unstart":
+        undo_unstart(store, tid)
     elif op == "percent":
         store.set_percent(tid, num(a, "value"))
     elif op == "done":
-        store.complete_task(tid)
+        mark_done(store, tid)
     elif op == "reopen":
         store.reopen_task(tid)
     elif op == "restore":
-        started = a.get("started_at")
-        if started is not None and not isinstance(started, str):
-            raise BadRequest('"started_at" must be a string or null')
-        store.restore_task(tid, num(a, "value"), started, flag(a, "someday"))
+        undo_done(store, tid, a)
     elif op == "edit":
         store.edit_task(tid, text(a, "title"))
     elif op == "delete":
@@ -85,7 +184,8 @@ def do_action(store: Store, a: dict) -> None:
     elif op == "archive_project":
         store.set_archived(num(a, "project_id"), flag(a, "archived"))
     elif op == "create_area":
-        store.create_project(text(a, "name"))
+        name = text(a, "name")
+        add_once(a, lambda: store.create_project(name))
     else:
         raise BadRequest(f"Unknown action {op!r}")
 

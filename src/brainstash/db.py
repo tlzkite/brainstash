@@ -364,6 +364,28 @@ class Store:
                 self.db.execute("UPDATE tasks SET started_at = ?, someday = 0 WHERE id = ?", (now(), tid))
         return self.task(tid)
 
+    def unstart_task(self, tid: int) -> tuple[sqlite3.Row, sqlite3.Row]:
+        """Take back a start: clear the start time and set progress to 0. Returns (before, after)."""
+        with self._write():
+            t = self.task(tid)
+            if t["repeat"]:
+                raise TaskError(f"#{tid} is a daily task; daily tasks are never started")
+            if t["completed_at"]:
+                raise TaskError(f"#{tid} is done (reopen it first)")
+            if not t["started_at"]:
+                raise TaskError(f"#{tid} is not started")
+            self.db.execute("UPDATE tasks SET started_at = NULL, percent = 0 WHERE id = ?", (tid,))
+        return t, self.task(tid)
+
+    def restore_start(self, tid: int, started_at: str, percent: int) -> sqlite3.Row:
+        """Put back a start that unstart_task cleared (used by the dashboard's Undo)."""
+        with self._write():
+            t = self.task(tid)
+            if t["repeat"] or t["completed_at"] or t["started_at"] or t["percent"]:
+                raise TaskError(f"#{tid} changed after it was set to not started, so there is nothing to undo")
+            self.db.execute("UPDATE tasks SET started_at = ?, percent = ? WHERE id = ?", (started_at, percent, tid))
+        return self.task(tid)
+
     def set_percent(self, tid: int, pct: int) -> sqlite3.Row:
         with self._write():
             t = self.task(tid)

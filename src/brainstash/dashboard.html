@@ -162,6 +162,11 @@ h2 { font-size: 13px; font-weight: 700; letter-spacing: .08em; text-transform: u
 
 .addbar { display: flex; gap: 8px; align-items: center; background: var(--surface); border: 1.5px solid var(--line); border-radius: 12px; padding: 6px 6px 6px 14px; margin-bottom: 22px; box-shadow: var(--shadow); }
 .addbar:focus-within { border-color: var(--accent); }
+.leftovers { display: flex; flex-direction: column; gap: 4px; margin: -14px 0 18px; font-size: 13px; }
+.nav-leftovers { margin: 6px 6px 0; font-size: 12px; }
+.leftover { display: flex; gap: 10px; align-items: center; color: var(--danger); min-width: 0; }
+.leftover .txt { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.leftover .link { border: 0; background: none; padding: 2px 0; color: var(--ink-2); text-decoration: underline; cursor: pointer; font: inherit; }
 .addbar input[type=text] { flex: 1; border: 0; outline: 0; background: transparent; padding: 8px 0; font-size: 16px; min-width: 0; }
 .seg-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 7px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink-2); font-size: 13px; font-weight: 600; user-select: none; white-space: nowrap; }
 .seg-toggle.on { background: var(--accent-soft); color: color-mix(in srgb, var(--accent) 65%, var(--ink)); border-color: transparent; }
@@ -273,6 +278,7 @@ let newAreaDraft = "";   // text in the New area box, kept across re-renders
 const addDrafts = {};    // add-box text per project id; kept here so a re-render never loses it
 let busy = false;        // true while the user is editing text inline
 let openMenu = null;
+let confirmDelete = null;  // task whose Delete is waiting for the second click; kept across re-renders
 let showArchived = false;
 let addDaily = false;
 const STEPS = [0, 25, 50, 75, 100];
@@ -358,6 +364,7 @@ async function act(payload, msg, undo) {
     });
   } catch (e) {
     if (S) render();
+    lastError = OFFLINE;
     toast(OFFLINE, null, true);
     load();  // the change may have been saved before the connection dropped
     return false;
@@ -366,7 +373,8 @@ async function act(payload, msg, undo) {
   if (!r.ok || !data || !Array.isArray(data.projects)) {
     // Redraw from the last good state, so a row hidden for a "done" or an unsaved edit comes back.
     if (S) render();
-    toast(data?.error || "Something went wrong", null, true);
+    lastError = data?.error || "Something went wrong";
+    toast(lastError, null, true);
     return false;
   }
   if (fresh(seq)) { S = data; render(); }
@@ -466,7 +474,7 @@ function renderNav() {
   const folders = list.filter(p => p.kind === "folder");
   const areas = list.filter(p => p.kind === "area");
   const input = el("input", { class: "field", placeholder: "New area, e.g. Self-care", "aria-label": "New area name",
-    "data-key": "new-area", oninput: () => { newAreaDraft = input.value; },
+    "data-key": "new-area", oninput: () => { newAreaDraft = input.value; typedInto("area", input.value); },
     onkeydown: e => { if (e.key === "Enter") addArea(input); } });
   input.value = newAreaDraft;
   nav.replaceChildren(...[
@@ -477,25 +485,105 @@ function renderNav() {
     el("div", { class: "nav-label" }, "Areas"),
     areas.map(navItem),
     el("div", { class: "new-area" }, input, el("button", { class: "btn small", "data-key": "new-area-add", onclick: () => addArea(input) }, "Add")),
+    leftoverLines(areaBox).length ? el("div", { class: "leftovers nav-leftovers" }, leftoverLines(areaBox)) : null,
     el("label", { class: "toggle-archived" },
       el("input", { type: "checkbox", checked: showArchived, "data-key": "show-archived", onchange: e => { showArchived = e.target.checked; render(); } }),
       "Show archived"),
   ].flat());
 }
 
+let lastError = "";      // the error act() showed last, kept with a failed add
+
+// Each add carries an id. When an add fails, its id stays with the text it was sent for, so
+// sending that same text again reuses the id and the server skips an add it already saved
+// (the connection dropped after the save). Once the box holds anything else, the id is gone.
+function newId() {
+  return crypto.randomUUID ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(36).slice(2);
+}
+const retry = {};      // box key -> { text, daily, id } for the failed text now in that box
+const leftovers = {};  // box key -> failed adds waiting for Put back or Dismiss: { text, daily, id, error }
+
+// The id to send for an add, reusing a failed add's id only for exactly the same text.
+function idFor(key, text, daily) {
+  const r = retry[key];
+  delete retry[key];
+  return r && r.text === text && r.daily === daily ? r.id : newId();
+}
+// Typing anything else into the box ends the chance to retry, so the old id cannot swallow it.
+function typedInto(key, value) {
+  if (retry[key] && value.trim() !== retry[key].text) delete retry[key];
+}
+
+// A failed add gives its text back. If the box is still empty it goes straight back in.
+// If newer text was typed meanwhile, that text stays alone in the box and the failed text
+// waits in a "Not added" line under it until Put back or Dismiss; it never joins on its own.
+function giveBack(b, f) {
+  if (!b.get().trim()) {
+    b.set(f.text);
+    retry[b.key] = { text: f.text, daily: f.daily, id: f.id };
+    const box = b.box();
+    if (box) {
+      box.value = f.text;
+      if (document.activeElement === box) { try { box.setSelectionRange(f.text.length, f.text.length); } catch (e) {} }
+    }
+    return;
+  }
+  (leftovers[b.key] ||= []).push({ ...f, error: lastError });
+  render();
+}
+function putBack(b, f) {
+  const list = leftovers[b.key] || [];
+  const i = list.indexOf(f);
+  if (i < 0) return;
+  list.splice(i, 1);
+  const typed = b.get();
+  if (typed.trim()) b.set(f.text + " " + typed.trimStart());  // the user chose to join them
+  else { b.set(f.text); retry[b.key] = { text: f.text, daily: f.daily, id: f.id }; }
+  render();
+  const box = b.box();
+  if (box) {
+    box.focus();
+    const at = typed.trim() ? f.text.length + 1 : box.value.length;  // start of the text that was there
+    try { box.setSelectionRange(at, at); } catch (e) {}
+  }
+}
+function dismiss(b, f) {
+  const list = leftovers[b.key] || [];
+  const i = list.indexOf(f);
+  if (i >= 0) list.splice(i, 1);
+  render();
+  b.box()?.focus();
+}
+function leftoverLines(b) {
+  return (leftovers[b.key] || []).map((f, i) => el("div", { class: "leftover", title: `${f.text}\n${f.error}` },
+    el("span", { class: "txt" }, `Not added: "${f.text}"`),
+    el("button", { class: "link", "data-key": `${b.key}-putback-${i}`, onclick: e => { e.stopPropagation(); putBack(b, f); } }, "Put back"),
+    el("button", { class: "link", "data-key": `${b.key}-dismiss-${i}`, onclick: e => { e.stopPropagation(); dismiss(b, f); } }, "Dismiss")));
+}
+const areaBox = { key: "area", get: () => newAreaDraft, set: v => { newAreaDraft = v; },
+                  box: () => document.querySelector('[data-key="new-area"]') };
+function addBox(pid) {
+  return { key: "add-" + pid, get: () => addDrafts[pid] || "", set: v => { addDrafts[pid] = v; },
+           box: () => view.kind === "project" && view.id === pid ? document.getElementById("add") : null };
+}
+
+let addingArea = false;  // an area add is in flight; a second Enter waits for it
+
 async function addArea(input) {
   const name = input.value.replace(/[\s\x00-\x1f\x7f]+/g, " ").trim();  // as the server stores it
-  if (!name) return;
+  if (!name || addingArea) return;
+  addingArea = true;
   const sent = name;
   newAreaDraft = ""; input.value = "";  // empty right away, so new typing starts fresh
-  if (!(await act({ op: "create_area", name }, `Created area "${name}"`))) {
-    if (!newAreaDraft) newAreaDraft = sent;  // failed: give the text back unless newer was typed
-    const box = document.querySelector('[data-key="new-area"]');
-    if (box && !box.value) box.value = newAreaDraft;
-  } else {
-    const p = S.projects.find(p => p.name.toLowerCase() === name.toLowerCase());
-    if (p) go({ kind: "project", id: p.id });
-  }
+  const id = idFor("area", name, false);
+  try {
+    if (!(await act({ op: "create_area", name, request_id: id }, `Created area "${name}"`))) {
+      giveBack(areaBox, { text: sent, daily: false, id });
+    } else {
+      const p = S.projects.find(p => p.name.toLowerCase() === name.toLowerCase());
+      if (p) go({ kind: "project", id: p.id });
+    }
+  } finally { addingArea = false; }
 }
 
 function greeting() {
@@ -611,27 +699,27 @@ function projectView(p) {
   // add bar
   const input = el("input", { type: "text", placeholder: addDaily ? "Add a daily task (resets every day)" : "Add a task and press Enter", "aria-label": "New task", id: "add", "data-key": "add-" + p.id });
   input.value = addDrafts[p.id] || "";
-  input.addEventListener("input", () => { addDrafts[p.id] = input.value; });
+  input.addEventListener("input", () => { addDrafts[p.id] = input.value; typedInto("add-" + p.id, input.value); });
   const submit = async () => {
     const title = input.value.trim();
     if (!title || addingIn.has(p.id)) return;
     addingIn.add(p.id);  // a second Enter while this one is in flight does nothing
     // Clear right away so the next task can be typed while this one is sent.
     addDrafts[p.id] = ""; input.value = "";
+    const daily = addDaily;
+    const id = idFor("add-" + p.id, title, daily);
     try {
-      const added = await act({ op: "add", project_id: p.id, title, daily: addDaily }, addDaily ? "Daily task added" : "Task added");
-      // Give the text back to this project's box, unless something newer was typed there.
-      if (!added && !addDrafts[p.id]) addDrafts[p.id] = title;
-      // render() already kept focus where the user left it; only refill this project's box.
-      const box = document.getElementById("add");
-      const here = view.kind === "project" && view.id === p.id;
-      if (box && here && !added && box.value === "") box.value = addDrafts[p.id];
+      const added = await act({ op: "add", project_id: p.id, title, daily, request_id: id }, daily ? "Daily task added" : "Task added");
+      // render() keeps focus where the user left it; only this project's box is refilled.
+      if (!added) giveBack(addBox(p.id), { text: title, daily, id });
     } finally { addingIn.delete(p.id); }
   };
   input.addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
   const dailyToggle = el("button", { class: "seg-toggle" + (addDaily ? " on" : ""), "data-key": "daily-" + p.id, title: "Daily tasks reset every day",
     onclick: () => { addDaily = !addDaily; render(); document.getElementById("add")?.focus(); } }, addDaily ? "Daily: on" : "Daily");
   wrap.append(el("div", { class: "addbar" }, input, dailyToggle, el("button", { class: "btn", "data-key": "add-btn-" + p.id, onclick: submit }, "Add")));
+  const waiting = leftoverLines(addBox(p.id));
+  if (waiting.length) wrap.append(el("div", { class: "leftovers" }, waiting));
 
   if (!tasks.length) {
     wrap.append(el("div", { class: "empty" }, el("div", { class: "big" }, "A clean slate"),
@@ -747,22 +835,25 @@ function taskRow(t, p) {
 function taskMenu(t, p) {
   const wrapM = el("div", { class: "menu-wrap" });
   const btn = el("button", { class: "icon-btn", "data-key": "more-" + t.id, "aria-label": "More", title: "More", html: DOTS_SVG });
-  btn.addEventListener("click", e => { e.stopPropagation(); openMenu = openMenu === t.id ? null : t.id; render(); });
+  btn.addEventListener("click", e => { e.stopPropagation(); openMenu = openMenu === t.id ? null : t.id; confirmDelete = null; render(); });
   wrapM.append(btn);
   if (openMenu === t.id) {
     const others = S.projects.filter(x => x.id !== p.id && !x.archived_at);
     const sel = el("select", { class: "field", "data-key": "move-" + t.id, "aria-label": "Move to" },
       el("option", { value: "" }, "Move to..."), others.map(x => el("option", { value: x.id }, x.name)));
     sel.addEventListener("change", () => { if (sel.value) { openMenu = null; act({ op: "move", id: t.id, project_id: +sel.value }, "Moved to " + byId(+sel.value).name); } });
-    let confirming = false;
-    const del = el("button", { class: "danger", "data-key": "delete-" + t.id }, "Delete...");
+    // A refresh rebuilds the menu, so the first click is remembered outside it.
+    const del = el("button", { class: "danger", "data-key": "delete-" + t.id },
+      confirmDelete === t.id ? "Click again to delete for good" : "Delete...");
     del.addEventListener("click", e => {
       e.stopPropagation();
-      if (!confirming) { confirming = true; del.textContent = "Click again to delete for good"; return; }
-      openMenu = null; act({ op: "delete", id: t.id }, "Deleted");
+      if (confirmDelete !== t.id) { confirmDelete = t.id; del.textContent = "Click again to delete for good"; return; }
+      confirmDelete = null; openMenu = null; act({ op: "delete", id: t.id }, "Deleted");
     });
     const menu = el("div", { class: "menu", onclick: e => e.stopPropagation() },
-      !t.completed_at ? el("button", { "data-key": "someday-" + t.id, onclick: () => { openMenu = null; act({ op: "someday", id: t.id }, t.someday ? "Back on the open list" : "Parked in Someday. No pressure.", () => act({ op: "someday", id: t.id })); } },
+      t.started_at && !t.completed_at ? el("button", { "data-key": "unstart-" + t.id, onclick: () => { openMenu = null; act({ op: "unstart", id: t.id }, "Set back to not started", () => act({ op: "undo_unstart", id: t.id }, "Start put back")); } },
+        "Mark not started") : null,
+      !t.completed_at && !t.daily ? el("button", { "data-key": "someday-" + t.id, onclick: () => { openMenu = null; act({ op: "someday", id: t.id }, t.someday ? "Back on the open list" : "Parked in Someday. No pressure.", () => act({ op: "someday", id: t.id })); } },
         t.someday ? "Move back to open" : "Park in Someday") : null,
       el("div", { class: "row" }, sel),
       del,

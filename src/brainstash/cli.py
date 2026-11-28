@@ -731,6 +731,8 @@ def stop_dashboard(port: int) -> bool:
 def cmd_ui(opts: dict) -> int:
     port = opts["port"]
     url = f"http://127.0.0.1:{port}/"
+    if opts["restart"] and (opts["stop"] or opts["status"] or opts["foreground"]):
+        return fail("--restart cannot be combined with --stop, --status, or --foreground")
     if opts["status"]:
         return ui_status(port)
     if opts["stop"]:
@@ -766,6 +768,14 @@ def cmd_ui(opts: dict) -> int:
         if not stop_dashboard(port):
             return fail(f"the dashboard on port {port} runs {restarted_from}, not {VERSION}, "
                         f"and could not be stopped (process id {info.get('pid', 'unknown')})")
+    elif opts["restart"] and ping(port):
+        # Same version, but it may be running code from before an edit (an editable install).
+        restarted_from = VERSION
+        if not stop_dashboard(port):
+            pid = (info or {}).get("pid", "unknown")
+            return fail(f"the dashboard on port {port} could not be stopped (process id {pid})")
+    elif opts["restart"]:
+        warn(f"no dashboard was running on port {port}; starting one")
     if not ping(port):
         log = default_db_path().parent / "dashboard.log"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -783,7 +793,9 @@ def cmd_ui(opts: dict) -> int:
             return fail(f"the dashboard did not start; see {log}")
     if opts["open"]:
         open_browser(url)
-    if restarted_from:
+    if restarted_from == VERSION:
+        ok("Restarted the dashboard.")
+    elif restarted_from:
         ok(f"Restarted the dashboard: it was running {restarted_from}, now {VERSION}")
     ok(f"Dashboard running at {url}")
     say(out(f"  It keeps running in the background. Stop it with: stash ui --stop{port_flag(port)}", "gray"))
@@ -808,9 +820,10 @@ def help_text() -> str:
         ("(no command)", "Show open tasks for this folder's project (or an overview elsewhere)"),
         ("add TEXT", "Add a task; TEXT is required (see Quoting below; options go before TEXT)"),
         ("start ID [ID...]", "Mark tasks as started"),
+        ("unstart ID [ID...]", "Set started tasks back to not started (clears start time and percent)"),
         ("ID PERCENT", "Set percent complete, 0-100; 100 marks it done"),
         ("done ID [ID...]", "Finish tasks; for a daily task, check it off for today (alias: finish, x)"),
-        ("reopen ID [ID...]", "Undo done; a daily task is unchecked for today (alias: undo)"),
+        ("reopen ID [ID...]", "Undo done: back at 75%, started; daily: unchecked today (alias: undo)"),
         ("ID", "Show every timestamp for one task"),
         ("edit ID TEXT", "Change a task's text (everything after ID is text)"),
         ("mv ID PROJECT", "Move a task to another project or area (alias: move)"),
@@ -822,31 +835,41 @@ def help_text() -> str:
         ("link NAME", "Point an existing project (NAME is exact) at the current folder"),
         ("archive [NAME]", "Hide a project (NAME or -p NAME is exact) from the list; run again to restore"),
         ("wins [DAYS]", "What you finished lately (DAYS optional, default: 7)"),
-        ("ui", "Open the browser dashboard (starts it in the background; restarts one left from an older version)"),
+        ("ui", "Open the dashboard; its background server is restarted if on another version"),
         ("ui --status", "Show whether the background dashboard is running, with its version and Python"),
+        ("ui --restart", "Stop the background dashboard and start it again"),
         ("ui --stop", "Stop the background dashboard"),
         ("status", "Version, Python, install, data file, and the dashboard (if it is running)"),
         ("context", "Plain summary of this folder's tasks, for scripts and editor hooks"),
         ("help", "Show this help (same as --help)"),
     ]
+    # Each description line fits in 67 characters, so no help line is wider than 100 columns.
     options = [
-        ("-p, --project NAME", "optional", "Use this project or area instead of the current folder.",
-         "Partial names work (not for archived projects, or with rename and archive)."),
-        ("", "", "With add, a new area is created if none matches. Default: current folder", None),
-        ("-d, --daily", "optional", "With add: a daily task that resets every day. Default: off", None),
-        ("-a, --all", "optional", "Include done, someday, and archived items. Default: off", None),
-        ("    --port N", "optional", f"With ui, --status, --stop, or status: the dashboard's port. Default: {DEFAULT_PORT}",
-         "If another program holds it, ui says so and exits; --stop leaves it alone."),
-        ("    --no-open", "optional", "With ui: start the dashboard without opening a browser. Default: off", None),
-        ("    --stop", "optional", "With ui: stop the background dashboard. Default: off", None),
-        ("    --status", "optional", "With ui: show whether the dashboard is running (exit 0 if it is,",
-         "1 if not). Default: off"),
-        ("    --foreground", "optional", "With ui: run the dashboard in this terminal instead. Default: off", None),
-        ("    --hook", "optional", "With context: print JSON for a session-start hook. Default: off", None),
-        ("    --color WHEN", "optional", "auto, always, or never. Default: auto (honors NO_COLOR, FORCE_COLOR)", None),
-        ("    --", "optional", "End of options: everything after it is task text (stash add -- -v is broken)", None),
-        ("-h, --help", "optional", "Show this help", None),
-        ("-v, --version", "optional", "Show the version", None),
+        ("-p, --project NAME", "optional", ["Use this project or area instead of the current folder.",
+                                            "Partial names work, except archived projects and with rename",
+                                            "and archive. With add, a new area is created if none matches.",
+                                            "Default: current folder"]),
+        ("-d, --daily", "optional", ["With add: a daily task that resets every day. Default: off"]),
+        ("-a, --all", "optional", ["Include done, someday, and archived items. Default: off"]),
+        ("    --port N", "optional", ["With ui, --restart, --status, --stop, or status: the port.",
+                                      "If another program holds it, ui says so and exits;",
+                                      "--stop leaves it alone.",
+                                      f"Default: {DEFAULT_PORT}"]),
+        ("    --no-open", "optional", ["With ui: do not open a browser. Default: off"]),
+        ("    --restart", "optional", ["With ui: stop the dashboard and start it again, even if it is",
+                                       "already on this version; starts one if none is running.",
+                                       "Not with --stop, --status, or --foreground. Default: off"]),
+        ("    --stop", "optional", ["With ui: stop the background dashboard. Default: off"]),
+        ("    --status", "optional", ["With ui: show whether the dashboard is running (exit 0 if it is,",
+                                      "1 if not). Default: off"]),
+        ("    --foreground", "optional", ["With ui: run the dashboard in this terminal instead. Default: off"]),
+        ("    --hook", "optional", ["With context: print JSON for a session-start hook. Default: off"]),
+        ("    --color WHEN", "optional", ["auto, always, or never; honors NO_COLOR and FORCE_COLOR.",
+                                          "Default: auto"]),
+        ("    --", "optional", ["End of options: everything after it is task text.",
+                                "Example: stash add -- -v is broken"]),
+        ("-h, --help", "optional", ["Show this help"]),
+        ("-v, --version", "optional", ["Show the version"]),
     ]
     lines = [
         "",
@@ -860,15 +883,14 @@ def help_text() -> str:
     ]
     lines += [f"  {c(f'{a:<19}')} {b}" for a, b in cmds]
     lines += ["", h("Options")]
-    for flag, req, desc, more in options:
-        lines.append(f"  {o(f'{flag:<20}')} {g(f'{req:<9}')} {desc}")
-        if more:
-            lines.append(f"  {'':<20} {'':<9} {more}")
+    for flag, req, desc in options:
+        lines.append(f"  {o(f'{flag:<20}')} {g(f'{req:<9}')} {desc[0]}")
+        lines += [f"  {'':<20} {'':<9} {more}" for more in desc[1:]]
     lines += [
         "",
         h("Getting started (in order)"),
         f"  1. {c('cd ~/code/my-project'):<40}  {g('the folder (or git repo) becomes the project;')}",
-        f"     {'':<40}  {g('from home, /, or a new folder whose path is not UTF-8: Inbox')}",
+        f"     {'':<40}  {g('from home, /, or a non-UTF-8 new folder: Inbox')}",
         f"  2. {c('stash add fix the login bug'):<40}  {g('log a task; it is timestamped')}",
         f"  3. {c('stash start 1')}  then  {c('stash 1 50')}  then  {c('stash done 1')}",
         f"  4. {c('stash add -p self-care -d Take meds'):<40}  {g('an area plus a daily task')}",
@@ -893,14 +915,14 @@ def help_text() -> str:
 VALUE_OPTS = {"-p": "project", "--project": "project", "--port": "port", "--color": "color"}
 FLAG_OPTS = {
     "-d": "daily", "--daily": "daily", "-a": "all", "--all": "all", "-h": "help", "--help": "help",
-    "-v": "version", "--version": "version", "--stop": "stop", "--status": "status", "--hook": "hook", "--foreground": "foreground",
+    "-v": "version", "--version": "version", "--stop": "stop", "--restart": "restart", "--status": "status", "--hook": "hook", "--foreground": "foreground",
 }
 
 
 def parse_args(argv: list[str]) -> tuple[dict, list[str]]:
     opts = {
         "project": None, "port": DEFAULT_PORT, "color": "auto", "daily": False, "all": False,
-        "help": False, "version": False, "stop": False, "status": False, "hook": False, "foreground": False, "open": True,
+        "help": False, "version": False, "stop": False, "restart": False, "status": False, "hook": False, "foreground": False, "open": True,
     }
     pos: list[str] = []
     i = 0
@@ -1022,6 +1044,13 @@ def run(opts: dict, pos: list[str]) -> int:
             t = store.start_task(tid)
             ok(f"Started #{t['id']}: {t['title']}")
         return each_id(args, start)
+    elif cmd == "unstart":
+        need(args, 1, "unstart ID [ID...]")
+
+        def unstart(tid):
+            before, t = store.unstart_task(tid)
+            ok(f"Set #{t['id']} back to not started: {t['title']} (cleared start {before['started_at']}, {before['percent']}%)")
+        return each_id(args, unstart)
     elif cmd in ("done", "finish", "x"):
         need(args, 1, "done ID [ID...]")
 

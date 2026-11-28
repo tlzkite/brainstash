@@ -1127,3 +1127,219 @@ def test_status_survives_odd_install_records(monkeypatch):
     tracked = '{"url": "https://h/r", "vcs_info": {"commit_id": "839a32f0", "requested_revision": "main"}}'
     monkeypatch.setattr(importlib.metadata, "distribution", lambda name: Dist(tracked))
     assert cli.install_source() == "from https://h/r at commit 839a32f (tracking main)"
+
+
+# ---- regressions: Undo after done uses the server's record ------------------
+
+def action(server, **payload):
+    return raw(server + "/api/action", json.dumps(payload).encode())
+
+
+def test_undo_keeps_a_terminal_change_the_page_had_not_seen(server, db):
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "paint the fence")
+    page_copy = {"value": 0, "started_at": None, "someday": False}  # what the page drew earlier
+    db.set_percent(t["id"], 50)  # a change from the terminal the page has not shown yet
+    started = db.task(t["id"])["started_at"]
+    assert action(server, op="done", id=t["id"])[0] == 200
+    status, _ = action(server, op="restore", id=t["id"], **page_copy)
+    assert status == 200
+    after = db.task(t["id"])
+    assert after["percent"] == 50 and after["started_at"] == started and after["completed_at"] is None
+
+
+def test_undo_refuses_when_the_task_changed_after_done(server, db):
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "x")
+    action(server, op="done", id=t["id"])
+    import time
+    time.sleep(1.1)  # completed_at has one-second resolution
+    db.reopen_task(t["id"])
+    db.complete_task(t["id"])  # finished again from the terminal
+    status, body = action(server, op="restore", id=t["id"], value=0, started_at=None, someday=False)
+    assert status == 400 and "changed after it was marked done" in body["error"]
+    assert db.task(t["id"])["completed_at"], "the newer done stands"
+
+
+def test_undo_without_a_server_record_uses_the_page_values(server, db):
+    from brainstash import server as srv
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "x")
+    action(server, op="done", id=t["id"])
+    srv.UNDO.clear()  # as after a dashboard restart
+    status, _ = action(server, op="restore", id=t["id"], value=0, started_at=None, someday=True)
+    assert status == 200 and db.task(t["id"])["someday"] == 1
+
+
+def test_daily_check_in_and_repeat_done_leave_no_record(server, db):
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    p = db.create_project("Home")
+    d = db.add_task(p["id"], "pills", daily=True)
+    action(server, op="done", id=d["id"])
+    t = db.add_task(p["id"], "x")
+    db.complete_task(t["id"])
+    action(server, op="done", id=t["id"])  # already done: nothing to undo to
+    assert d["id"] not in srv.UNDO and t["id"] not in srv.UNDO
+
+
+
+def test_help_lines_fit_in_100_columns(monkeypatch, capsys):
+    # The default data location (shown as ~/.local/share/...), since a long custom path
+    # in BRAINSTASH_DB is the user's own choice and can be any length.
+    monkeypatch.delenv("BRAINSTASH_DB")
+    monkeypatch.delenv("XDG_DATA_HOME")
+    assert run("--help") == 0
+    wide = [line for line in capsys.readouterr().out.splitlines() if len(line) > 100]
+    assert wide == [], wide
+
+
+def test_context_is_silent_in_an_archived_project_folder(db, project_dir, capsys):
+    run("add", "x")
+    p = db.project_by_path(str(project_dir.resolve()))
+    db.set_archived(p["id"], True)
+    capsys.readouterr()
+    assert run("context", "--hook") == 0
+    assert capsys.readouterr().out == ""
+
+
+def test_undo_record_moves_to_newest_when_marked_again(server, db):
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    p = db.create_project("Home")
+    a, b = db.add_task(p["id"], "a"), db.add_task(p["id"], "b")
+    action(server, op="done", id=a["id"])
+    action(server, op="done", id=b["id"])
+    action(server, op="restore", id=a["id"], value=0, started_at=None, someday=False)
+    action(server, op="done", id=a["id"])
+    assert list(srv.UNDO) == [b["id"], a["id"]]
+
+
+def count(db, sql, *args):
+    return db.db.execute(sql, args).fetchone()[0]
+
+
+def test_a_retried_add_with_the_same_id_is_saved_once(server, db):
+    p = db.create_project("Home")
+    for _ in range(2):  # the reply to the first try was lost, so the page sends it again
+        assert action(server, op="add", project_id=p["id"], title="buy milk", request_id="r-1")[0] == 200
+    assert count(db, "SELECT COUNT(*) FROM tasks WHERE title = ?", "buy milk") == 1
+    # A new add of the same text has a new id, so it is a second task on purpose.
+    assert action(server, op="add", project_id=p["id"], title="buy milk", request_id="r-2")[0] == 200
+    assert action(server, op="add", project_id=p["id"], title="buy milk")[0] == 200  # no id: as before
+    assert count(db, "SELECT COUNT(*) FROM tasks WHERE title = ?", "buy milk") == 3
+
+
+def test_a_failed_add_does_not_use_up_its_id(server, db):
+    p = db.create_project("Home")
+    status, body = action(server, op="add", project_id=p["id"], title="x" * 5000, request_id="r-3")
+    assert status == 400 and "too long" in body["error"]
+    assert action(server, op="add", project_id=p["id"], title="short", request_id="r-3")[0] == 200
+    assert count(db, "SELECT COUNT(*) FROM tasks WHERE title = ?", "short") == 1
+
+
+def test_a_retried_area_with_the_same_id_is_created_once(server, db):
+    for _ in range(2):
+        assert action(server, op="create_area", name="Errands", request_id="a-1")[0] == 200
+    assert count(db, "SELECT COUNT(*) FROM projects WHERE name = ?", "Errands") == 1
+
+
+@pytest.mark.parametrize("rid", ["", 5, "x" * 101])
+def test_a_bad_request_id_is_refused(server, db, rid):
+    p = db.create_project("Home")
+    status, body = action(server, op="add", project_id=p["id"], title="t", request_id=rid)
+    assert status == 400 and "request_id" in body["error"]
+    assert count(db, "SELECT COUNT(*) FROM tasks") == 0
+
+
+def test_a_request_id_counts_only_for_its_own_op_and_for_a_while(server, db, monkeypatch):
+    from brainstash import server as srv
+    p = db.create_project("Home")
+    assert action(server, op="add", project_id=p["id"], title="t1", request_id="same")[0] == 200
+    assert action(server, op="create_area", name="Garden", request_id="same")[0] == 200
+    assert count(db, "SELECT COUNT(*) FROM projects WHERE name = ?", "Garden") == 1
+    clock = [srv.time.monotonic() + srv.ADDED_TTL + 1]
+    monkeypatch.setattr(srv.time, "monotonic", lambda: clock[0])
+    assert action(server, op="add", project_id=p["id"], title="t1", request_id="same")[0] == 200
+    assert count(db, "SELECT COUNT(*) FROM tasks WHERE title = ?", "t1") == 2
+
+
+def test_unstart_clears_the_start_and_progress(db, capsys):
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "paint")
+    db.set_percent(t["id"], 50)
+    assert cli.main(["unstart", str(t["id"])]) == 0
+    out = capsys.readouterr().out
+    assert "back to not started" in out and "50%" in out
+    row = db.task(t["id"])
+    assert row["started_at"] is None and row["percent"] == 0 and row["completed_at"] is None
+
+
+def test_unstart_refuses_daily_done_and_unstarted_tasks(db, capsys):
+    p = db.create_project("Home")
+    daily = db.add_task(p["id"], "pills", daily=True)
+    done = db.add_task(p["id"], "done one")
+    db.complete_task(done["id"])
+    fresh = db.add_task(p["id"], "fresh")
+    for tid, msg in [(daily["id"], "daily"), (done["id"], "reopen it first"), (fresh["id"], "not started")]:
+        assert cli.main(["unstart", str(tid)]) == 1
+        assert msg in capsys.readouterr().err
+    assert db.task(done["id"])["completed_at"] is not None
+
+
+def test_dashboard_unstart_undo_puts_the_exact_start_back(server, db):
+    from brainstash import server as srv
+    srv.UNSTARTED.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "paint")
+    db.set_percent(t["id"], 25)
+    before = db.task(t["id"])
+    assert action(server, op="unstart", id=t["id"])[0] == 200
+    assert db.task(t["id"])["started_at"] is None
+    assert action(server, op="undo_unstart", id=t["id"])[0] == 200
+    row = db.task(t["id"])
+    assert row["started_at"] == before["started_at"] and row["percent"] == 25
+    status, body = action(server, op="undo_unstart", id=t["id"])  # the record is used up
+    assert status == 400 and body["error"] == f"Nothing to undo for #{t['id']}"
+
+
+def test_dashboard_unstart_undo_leaves_a_newer_start_alone(server, db):
+    from brainstash import server as srv
+    srv.UNSTARTED.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "paint")
+    db.start_task(t["id"])
+    action(server, op="unstart", id=t["id"])
+    db.set_percent(t["id"], 50)  # started again from the terminal meanwhile
+    status, body = action(server, op="undo_unstart", id=t["id"])
+    assert status == 400 and "changed after" in body["error"]
+    assert db.task(t["id"])["percent"] == 50
+
+
+def test_ui_restart_restarts_a_current_dashboard(db, monkeypatch, capsys):
+    state = old_dashboard(monkeypatch, cli.VERSION)
+    assert run("ui", "--restart", "--no-open", "--port", "18999") == 0
+    out = capsys.readouterr().out
+    assert state["stopped"] == 1 and state["started"] == 1
+    assert "Restarted the dashboard.\n" in out
+
+
+def test_ui_restart_with_nothing_running_starts_one(db, monkeypatch, capsys):
+    state = old_dashboard(monkeypatch, cli.VERSION)
+    state["running"] = False
+    assert run("ui", "--restart", "--no-open", "--port", "18999") == 0
+    cap = capsys.readouterr()
+    assert state["stopped"] == 0 and state["started"] == 1
+    assert "no dashboard was running" in cap.err and "Restarted" not in cap.out
+
+
+@pytest.mark.parametrize("other", ["--stop", "--status", "--foreground"])
+def test_ui_restart_refuses_other_modes(db, monkeypatch, capsys, other):
+    state = old_dashboard(monkeypatch, cli.VERSION)
+    assert run("ui", "--restart", other, "--port", "18999") == 1
+    assert "cannot be combined" in capsys.readouterr().err
+    assert state["stopped"] == 0 and state["started"] == 0

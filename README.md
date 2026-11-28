@@ -29,7 +29,10 @@ uv tool install git+https://github.com/tlzkite/brainstash
 ```
 
 This puts `stash` on your PATH, plus `t` as a one-letter alias for the same
-command (every example below works with either). If you already have a `t` command or
+command (every example below works with either). If `stash` then gives "command not
+found", uv's tool folder (usually `~/.local/bin`) is not on your PATH yet; uv prints a
+warning about it during the install. Run `uv tool update-shell`, then open a new
+terminal. If you already have a `t` command or
 shell alias, whichever comes first on your PATH (or the alias) wins; `stash` always
 works.
 
@@ -140,8 +143,11 @@ stash add -- -v flag is broken     # -- when the text starts with a dash
 stash add -p self-care -d Take meds
 stash add -p self-care -d Walk 10 minutes
 stash today                     # all daily items, everywhere
-stash done 4                    # checked off for today; resets tomorrow
+stash done ID                   # checked off for today; resets tomorrow
 ```
+
+Use the ID that `stash add` printed (`Added daily task #12 ...`) or that `stash today`
+shows. Task numbers count across all projects and areas, so yours will differ.
 
 ## Commands
 
@@ -150,9 +156,10 @@ stash done 4                    # checked off for today; resets tomorrow
 | `stash` | Open tasks for this folder's project, or an overview elsewhere |
 | `stash add TEXT` | Add a task (`-d` for daily, `-p NAME` for another project or area) |
 | `stash start ID [ID...]` | Mark tasks as started |
+| `stash unstart ID [ID...]` | Set started tasks back to not started; clears the start time and percent |
 | `stash ID PERCENT` | Set percent complete; 100 marks it done |
 | `stash done ID [ID...]` | Finish tasks, or check off a daily task for today (alias: `finish`, `x`) |
-| `stash reopen ID [ID...]` | Undo done (alias: `undo`) |
+| `stash reopen ID [ID...]` | Undo done; the task comes back at 75% and started, and a daily task is unchecked for today (alias: `undo`) |
 | `stash ID` | Every timestamp for one task |
 | `stash edit ID TEXT` | Change a task's text (everything after ID is text) |
 | `stash mv ID PROJECT` | Move a task to another project or area (alias: `move`) |
@@ -166,6 +173,7 @@ stash done 4                    # checked off for today; resets tomorrow
 | `stash wins [DAYS]` | What you finished lately |
 | `stash ui` | Start the dashboard in the background and open it |
 | `stash ui --status` | Show whether the background dashboard is running, with its version and Python |
+| `stash ui --restart` | Stop the background dashboard and start it again |
 | `stash ui --stop` | Stop the background dashboard |
 | `stash status` | The installed version, its Python, how it was installed, the data file, and the dashboard if it is running |
 | `stash context` | Plain summary of this folder's tasks, for scripts and hooks |
@@ -210,20 +218,31 @@ it. `stash status` shows the same dashboard details along with stash's own versi
 Python, install source, and data file, or says the dashboard is not running. In the
 dashboard you can add tasks (press `n` on a project page), check them off, set
 progress with one click, rename, archive, and create projects and areas, and move or
-park tasks. Finishing a regular task shows an Undo button for a few seconds that puts
-the task back exactly as it was (same percent, started or not, someday or not), so a
-misclick costs nothing. A daily check-off has no Undo; click it again to uncheck.
-Changes made in the terminal show up within about 10 seconds.
+park tasks. A task started by mistake can be set back to not started from its "..."
+menu (Mark not started, with Undo). Finishing a regular task shows an Undo button for
+a few seconds that puts the task back exactly as it was the moment before you clicked
+(same percent, started or not, someday or not), even if you had just changed it from
+the terminal, so a misclick costs nothing. If the task was reopened or finished again
+after you finished it, Undo leaves the newer change alone (unless that happened
+within the same second, which it cannot tell apart). Reopening is different: `stash
+reopen`, or clicking the check on a finished task in the dashboard, puts the task
+back on the open list at 75% and started, since it was finished once. Only the Undo
+button restores the exact earlier state. A daily check-off has no Undo; click it
+again to uncheck. Changes made in the terminal show up within about 10 seconds.
 
 The header shows the version of the running dashboard, for example
-`brainstash (v26.11.4)`. If `stash ui` finds a dashboard from a different version
+`brainstash (v26.11.5)`. If `stash ui` finds a dashboard from a different version
 still running (say, after an upgrade), it restarts it on the installed version, and
-`stash ui --status` warns about the mismatch.
+`stash ui --status` warns about the mismatch. A dashboard already on this version is
+left running; `stash ui --restart` stops it and starts it again (useful with an
+editable install, where the code changes but the version does not), or starts one if
+none is running. A dashboard started with `--foreground` is restarted in the
+background.
 
 If the port is taken by another program, `stash ui` says so and exits; pick another
 with `--port N`. A dashboard started with `--port N` is checked and stopped with the
-same flag: `stash ui --status --port N` and `stash ui --stop --port N` (the hints stash
-prints include it). `stash ui --stop` never touches a program that is not the dashboard.
+same flag: `stash ui --status --port N`, `stash ui --restart --port N`, and
+`stash ui --stop --port N` (the hints stash prints include it). `stash ui --stop` never touches a program that is not the dashboard.
 
 Keyboard: `n` jumps to the add box on a project page and `g` goes to the overview
 (both are ignored while Cmd, Ctrl, or Alt is held). Tab reaches every control; press
@@ -269,8 +288,11 @@ such as this one:
 Tasks | weather-cli: 3 open, 2 in progress; 2 daily items left today  (run stash to see them)
 ```
 
-In a folder with nothing to report it prints nothing. If `stash` is missing or fails, the hook does
-nothing, so it can never break a session.
+It prints nothing only when the folder is not a project (an archived project's folder
+counts as not a project) and no daily items are pending today. Any other project
+folder always gets its summary, even with nothing open, and pending daily items show
+up in every folder. If `stash` is missing or fails, the hook
+does nothing, so it can never break a session.
 
 The hook assumes `uv tool install` put `stash` in `~/.local/bin`, its default. If you
 set `UV_TOOL_BIN_DIR` or `XDG_BIN_HOME`, or installed it some other way, run
