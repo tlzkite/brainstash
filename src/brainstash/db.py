@@ -38,7 +38,7 @@ CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project_id);
 """
 
 # Bump this and add a step to MIGRATIONS whenever the schema changes.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 
 def name_key(name: str) -> str:
@@ -79,7 +79,49 @@ def _migrate_2(db: sqlite3.Connection) -> None:
     db.execute("CREATE UNIQUE INDEX projects_name_key ON projects(name_key)")
 
 
-MIGRATIONS = {1: _migrate_1, 2: _migrate_2}
+def _migrate_3(db: sqlite3.Connection) -> None:
+    """Tasks get a change counter, rev, that goes up whenever a task's state changes.
+
+    The dashboard's Undo compares it to tell whether a task was changed since (from the
+    terminal, say), even within the same second. A trigger keeps it, so every writer
+    counts, older brainstash versions included. Title edits and moves do not count.
+    """
+    db.execute("ALTER TABLE tasks ADD COLUMN rev INTEGER NOT NULL DEFAULT 0")
+    db.execute("""
+        CREATE TRIGGER tasks_rev AFTER UPDATE OF percent, started_at, completed_at, someday ON tasks
+        WHEN OLD.percent IS NOT NEW.percent OR OLD.started_at IS NOT NEW.started_at
+          OR OLD.completed_at IS NOT NEW.completed_at OR OLD.someday IS NOT NEW.someday
+        BEGIN
+            UPDATE tasks SET rev = rev + 1 WHERE id = NEW.id;
+        END""")
+
+
+def _migrate_4(db: sqlite3.Connection) -> None:
+    """Done tasks remember their state from just before, so reopen can put it back.
+
+    prev_percent is NULL when nothing was saved (a task finished before this schema).
+    Triggers keep the columns: they are filled when a task becomes done, by any writer,
+    and cleared when it stops being done.
+    """
+    for col in ("prev_percent INTEGER", "prev_started_at TEXT", "prev_someday INTEGER"):
+        db.execute(f"ALTER TABLE tasks ADD COLUMN {col}")
+    db.execute("""
+        CREATE TRIGGER tasks_prev_save AFTER UPDATE OF completed_at ON tasks
+        WHEN OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL
+        BEGIN
+            UPDATE tasks SET prev_percent = OLD.percent, prev_started_at = OLD.started_at,
+                             prev_someday = OLD.someday WHERE id = NEW.id;
+        END""")
+    db.execute("""
+        CREATE TRIGGER tasks_prev_clear AFTER UPDATE OF completed_at ON tasks
+        WHEN NEW.completed_at IS NULL
+        BEGIN
+            UPDATE tasks SET prev_percent = NULL, prev_started_at = NULL, prev_someday = NULL
+            WHERE id = NEW.id;
+        END""")
+
+
+MIGRATIONS = {1: _migrate_1, 2: _migrate_2, 3: _migrate_3, 4: _migrate_4}
 
 MAX_TITLE = 2000
 MAX_NAME = 200
@@ -430,9 +472,14 @@ class Store:
             elif not t["completed_at"]:
                 raise TaskError(f"#{tid} is not done")
             else:
-                # A reopened task goes back to 75%: it was finished once, so it is mostly done.
+                # Back to the state from just before it was done, when that was saved. A task
+                # finished before stash saved it goes to 75%: it was finished once, so it is mostly done.
                 self.db.execute(
-                    "UPDATE tasks SET completed_at = NULL, percent = CASE WHEN percent = 100 THEN 75 ELSE percent END"
+                    "UPDATE tasks SET completed_at = NULL,"
+                    " percent = CASE WHEN prev_percent IS NOT NULL THEN prev_percent"
+                    "   WHEN percent = 100 THEN 75 ELSE percent END,"
+                    " started_at = CASE WHEN prev_percent IS NOT NULL THEN prev_started_at ELSE started_at END,"
+                    " someday = CASE WHEN prev_percent IS NOT NULL THEN prev_someday ELSE someday END"
                     " WHERE id = ?",
                     (tid,),
                 )
@@ -491,7 +538,13 @@ class Store:
             # A daily task cannot be parked, but one parked by an older version can come back.
             if t["repeat"] and not t["someday"]:
                 raise TaskError(f"#{tid} is a daily task; daily tasks cannot be parked in Someday")
-            self.db.execute("UPDATE tasks SET someday = ? WHERE id = ?", (0 if t["someday"] else 1, tid))
+            new = 0 if t["someday"] else 1
+            # Parked or unparked while done: that newer choice is what reopen puts back.
+            self.db.execute(
+                "UPDATE tasks SET someday = ?,"
+                " prev_someday = CASE WHEN prev_percent IS NOT NULL THEN ? ELSE prev_someday END WHERE id = ?",
+                (new, new, tid),
+            )
         return self.task(tid)
 
     def delete_task(self, tid: int) -> sqlite3.Row:
@@ -511,6 +564,8 @@ class Store:
 
     def task_dict(self, t: sqlite3.Row) -> dict:
         d = dict(t)
+        for internal in ("rev", "prev_percent", "prev_started_at", "prev_someday"):
+            d.pop(internal, None)  # bookkeeping for Undo and reopen; the page does not need it
         d["someday"] = bool(d["someday"])
         d["daily"] = d.pop("repeat") == "daily"
         if d["daily"]:

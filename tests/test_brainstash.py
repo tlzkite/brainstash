@@ -49,7 +49,7 @@ def test_task_lifecycle_records_timestamps(db):
     assert t["percent"] == 100 and t["completed_at"]
 
     t = db.reopen_task(t["id"])
-    assert t["completed_at"] is None and t["percent"] == 75
+    assert t["completed_at"] is None and t["percent"] == 50, "reopen puts back the percent from before done"
 
 
 def test_percent_100_completes(db):
@@ -1156,10 +1156,8 @@ def test_undo_refuses_when_the_task_changed_after_done(server, db):
     p = db.create_project("Home")
     t = db.add_task(p["id"], "x")
     action(server, op="done", id=t["id"])
-    import time
-    time.sleep(1.1)  # completed_at has one-second resolution
     db.reopen_task(t["id"])
-    db.complete_task(t["id"])  # finished again from the terminal
+    db.complete_task(t["id"])  # finished again from the terminal, within the same second
     status, body = action(server, op="restore", id=t["id"], value=0, started_at=None, someday=False)
     assert status == 400 and "changed after it was marked done" in body["error"]
     assert db.task(t["id"])["completed_at"], "the newer done stands"
@@ -1343,3 +1341,225 @@ def test_ui_restart_refuses_other_modes(db, monkeypatch, capsys, other):
     assert run("ui", "--restart", other, "--port", "18999") == 1
     assert "cannot be combined" in capsys.readouterr().err
     assert state["stopped"] == 0 and state["started"] == 0
+
+
+def test_schema_3_adds_a_change_counter_to_existing_tasks(tmp_path):
+    import sqlite3
+    from brainstash.db import SCHEMA, MIGRATIONS, SCHEMA_VERSION
+    path = tmp_path / "v2.db"
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    for v in (1, 2):
+        MIGRATIONS[v](old)
+    old.execute("PRAGMA user_version = 2")
+    old.execute("INSERT INTO projects (name, name_key, created_at) VALUES ('Home', 'home', '2026-01-01 00:00:00')")
+    old.execute("INSERT INTO tasks (project_id, title, created_at) VALUES (1, 'old task', '2026-01-01 00:00:00')")
+    old.commit()
+    old.close()
+    s = Store(path)
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert s.task(1)["rev"] == 0 and s.task(1)["title"] == "old task"
+    s.start_task(1)
+    assert s.task(1)["rev"] == 1
+    s.close()
+
+
+def test_rev_counts_state_changes_only(db):
+    p = db.create_project("Home")
+    q = db.create_project("Work")
+    t = db.add_task(p["id"], "x")
+    assert db.task(t["id"])["rev"] == 0
+    db.edit_task(t["id"], "renamed")
+    db.move_task(t["id"], q["id"])
+    assert db.task(t["id"])["rev"] == 0  # text and project are not state
+    db.set_percent(t["id"], 50)
+    rev = db.task(t["id"])["rev"]
+    assert rev > 0
+    db.start_task(t["id"])  # already started: nothing changes
+    db.set_percent(t["id"], 50)
+    assert db.task(t["id"])["rev"] == rev
+    db.complete_task(t["id"])
+    db.complete_task(t["id"])  # already done: nothing changes
+    assert db.task(t["id"])["rev"] == rev + 1
+
+
+def test_undo_still_works_after_a_title_edit(server, db):
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "x")
+    db.set_percent(t["id"], 25)
+    action(server, op="done", id=t["id"])
+    db.edit_task(t["id"], "x, reworded")
+    status, _ = action(server, op="restore", id=t["id"], value=0, started_at=None, someday=False)
+    row = db.task(t["id"])
+    assert status == 200 and row["completed_at"] is None and row["percent"] == 25
+
+
+def test_unstart_undo_refuses_after_a_start_and_unstart_from_the_terminal(server, db):
+    from brainstash import server as srv
+    srv.UNSTARTED.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "paint")
+    db.set_percent(t["id"], 75)
+    action(server, op="unstart", id=t["id"])
+    db.start_task(t["id"])
+    db.set_percent(t["id"], 60)
+    db.unstart_task(t["id"])  # looks the same as after the dashboard's unstart
+    status, body = action(server, op="undo_unstart", id=t["id"])
+    assert status == 400 and "changed after" in body["error"]
+    assert db.task(t["id"])["started_at"] is None
+
+
+def test_undo_refuses_when_the_task_number_went_to_a_new_task(server, db, monkeypatch):
+    from datetime import datetime
+    from brainstash import db as dbmod
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    moment = [datetime(2026, 6, 15, 12, 0, 0)]
+    monkeypatch.setattr(dbmod, "clock", lambda: moment[0])
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "old")
+    action(server, op="done", id=t["id"])
+    db.delete_task(t["id"])
+    moment[0] = datetime(2026, 6, 15, 12, 0, 5)
+    new = db.add_task(p["id"], "brand new task")
+    assert new["id"] == t["id"]  # the number is reused
+    db.complete_task(new["id"])
+    status, body = action(server, op="restore", id=t["id"], value=0, started_at=None, someday=False)
+    assert status == 400 and "changed after" in body["error"]
+    assert db.task(new["id"])["completed_at"] is not None
+
+
+def test_status_shows_the_schema(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from brainstash.db import SCHEMA_VERSION
+    no_dashboard(monkeypatch)
+    path = tmp_path / "tasks.db"
+    monkeypatch.setenv("BRAINSTASH_DB", str(path))
+    run("status")
+    assert f"Schema        none yet; this version writes schema {SCHEMA_VERSION}" in capsys.readouterr().out
+    Store(path).close()
+    run("status")
+    assert f"Schema        {SCHEMA_VERSION}\n" in capsys.readouterr().out
+    for v, expected in [(SCHEMA_VERSION - 1, f"upgraded to {SCHEMA_VERSION} the next time"),
+                        (SCHEMA_VERSION + 1, "newer than this version reads")]:
+        c = sqlite3.connect(path)
+        c.execute(f"PRAGMA user_version = {v}")
+        c.close()
+        run("status")
+        assert expected in capsys.readouterr().out
+    c = sqlite3.connect(path)
+    assert c.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1, "status never changes the file"
+    c.close()
+
+
+def test_reopen_puts_back_the_state_from_before_done(db):
+    p = db.create_project("Home")
+    fresh = db.add_task(p["id"], "never started")
+    db.complete_task(fresh["id"])
+    t = db.reopen_task(fresh["id"])
+    assert t["percent"] == 0 and t["started_at"] is None and t["completed_at"] is None
+    parked = db.add_task(p["id"], "parked")
+    db.toggle_someday(parked["id"])
+    db.set_percent(parked["id"], 100)  # 100% is done too
+    t = db.reopen_task(parked["id"])
+    assert t["someday"] == 1 and t["percent"] == 0
+    half = db.add_task(p["id"], "half")
+    db.set_percent(half["id"], 40)
+    started = db.task(half["id"])["started_at"]
+    db.complete_task(half["id"])
+    db.complete_task(half["id"])  # already done: the saved state stays
+    t = db.reopen_task(half["id"])
+    assert t["percent"] == 40 and t["started_at"] == started
+    assert t["prev_percent"] is None, "the saved state is used up"
+
+
+def test_reopen_of_a_task_done_before_the_state_was_saved_goes_to_75(db):
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "old")
+    db.complete_task(t["id"])
+    db.db.execute("UPDATE tasks SET prev_percent = NULL, prev_started_at = NULL, prev_someday = NULL")
+    db.db.commit()
+    t = db.reopen_task(t["id"])
+    assert t["percent"] == 75 and t["started_at"] is not None
+
+
+def test_leaving_done_any_other_way_clears_the_saved_state(server, db):
+    from brainstash import server as srv
+    srv.UNDO.clear()
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "x")
+    db.set_percent(t["id"], 40)
+    db.complete_task(t["id"])
+    db.set_percent(t["id"], 30)  # reopened by setting a percent
+    assert db.task(t["id"])["prev_percent"] is None
+    db.complete_task(t["id"])
+    assert db.task(t["id"])["prev_percent"] == 30
+    assert action(server, op="restore", id=t["id"], value=0, started_at=None, someday=False)[0] == 200
+    assert db.task(t["id"])["prev_percent"] is None
+
+
+def test_cli_reopen_says_what_it_put_back(db, capsys):
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "paint")
+    db.set_percent(t["id"], 40)
+    db.complete_task(t["id"])
+    assert cli.main(["reopen", str(t["id"])]) == 0
+    assert "back to 40%, started, as before it was done" in capsys.readouterr().out
+    db.complete_task(t["id"])
+    db.db.execute("UPDATE tasks SET prev_percent = NULL")
+    db.db.commit()
+    assert cli.main(["reopen", str(t["id"])]) == 0
+    assert "at 75%: it was done before stash saved its earlier state" in capsys.readouterr().out
+
+
+def test_dashboard_reopen_puts_back_the_earlier_percent(server, db):
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "x")
+    db.set_percent(t["id"], 25)
+    action(server, op="done", id=t["id"])
+    assert action(server, op="reopen", id=t["id"])[0] == 200
+    assert db.task(t["id"])["percent"] == 25
+
+
+def test_schema_4_keeps_done_tasks_and_saves_nothing_for_them(tmp_path):
+    import sqlite3
+    from brainstash.db import SCHEMA, MIGRATIONS
+    path = tmp_path / "v3.db"
+    old = sqlite3.connect(path)
+    old.executescript(SCHEMA)
+    for v in (1, 2, 3):
+        MIGRATIONS[v](old)
+    old.execute("PRAGMA user_version = 3")
+    old.execute("INSERT INTO projects (name, name_key, created_at) VALUES ('Home', 'home', '2026-01-01 00:00:00')")
+    old.execute("INSERT INTO tasks (project_id, title, percent, created_at, started_at, completed_at)"
+                " VALUES (1, 'done long ago', 100, '2026-01-01 00:00:00', '2026-01-01 00:00:00', '2026-01-02 00:00:00')")
+    old.commit()
+    old.close()
+    s = Store(path)
+    assert s.db.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert s.task(1)["prev_percent"] is None and s.task(1)["completed_at"] == "2026-01-02 00:00:00"
+    assert s.reopen_task(1)["percent"] == 75
+    s.close()
+
+
+def test_someday_choice_made_while_done_survives_reopen(db, capsys):
+    p = db.create_project("Home")
+    t = db.add_task(p["id"], "x")
+    db.set_percent(t["id"], 20)
+    db.complete_task(t["id"])
+    db.toggle_someday(t["id"])  # parked while done
+    assert cli.main(["reopen", str(t["id"])]) == 0
+    row = db.task(t["id"])
+    assert row["someday"] == 1 and row["percent"] == 20
+    assert "back to 20%, started, in Someday, as before it was done" in capsys.readouterr().out
+
+
+def test_state_payload_leaves_out_bookkeeping_columns(server, db):
+    p = db.create_project("Home")
+    db.complete_task(db.add_task(p["id"], "x")["id"])
+    status, body = raw(server + "/api/state", method="GET")
+    text = json.dumps(body)
+    assert status == 200 and '"title": "x"' in text
+    assert "prev_percent" not in text and '"rev"' not in text

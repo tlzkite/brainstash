@@ -86,6 +86,12 @@ def add_once(a: dict, add) -> None:
         ADDED[key] = now_s
 
 
+def same_task(t, saved: dict) -> bool:
+    """Whether a task is unchanged since the record was saved. The creation time catches a
+    task that was deleted and whose number went to a new task (task numbers can be reused)."""
+    return t["rev"] == saved["rev"] and t["created_at"] == saved["created_at"]
+
+
 def mark_done(store: Store, tid: int) -> None:
     """Mark a task done, remembering its state from the same database transaction."""
     with store._write():
@@ -97,7 +103,7 @@ def mark_done(store: Store, tid: int) -> None:
     with UNDO_LOCK:
         UNDO.pop(tid, None)  # re-insert, so the newest record is the last one evicted
         UNDO[tid] = {"percent": t["percent"], "started_at": t["started_at"], "someday": bool(t["someday"]),
-                     "completed_at": after["completed_at"]}
+                     "rev": after["rev"], "created_at": t["created_at"]}
         while len(UNDO) > UNDO_LIMIT:
             UNDO.pop(next(iter(UNDO)))
 
@@ -108,10 +114,12 @@ UNSTARTED: dict[int, dict] = {}
 
 
 def mark_unstarted(store: Store, tid: int) -> None:
-    before, _ = store.unstart_task(tid)
+    with store._write():  # read the counter in the same transaction as the change
+        before, after = store.unstart_task(tid)
     with UNDO_LOCK:
         UNSTARTED.pop(tid, None)
-        UNSTARTED[tid] = {"started_at": before["started_at"], "percent": before["percent"]}
+        UNSTARTED[tid] = {"started_at": before["started_at"], "percent": before["percent"],
+                          "rev": after["rev"], "created_at": before["created_at"]}
         while len(UNSTARTED) > UNDO_LIMIT:
             UNSTARTED.pop(next(iter(UNSTARTED)))
 
@@ -121,9 +129,12 @@ def undo_unstart(store: Store, tid: int) -> None:
         saved = UNSTARTED.pop(tid, None)
     if not saved:
         raise TaskError(f"Nothing to undo for #{tid}")
-    # A start and unstart again from the terminal in between leave the task looking the same,
-    # so that case is not detected; tasks have no change marker to tell it apart.
-    store.restore_start(tid, saved["started_at"], saved["percent"])
+    # Check and restore in one transaction. The change counter catches any change since,
+    # even a start and unstart again from the terminal that leave the task looking the same.
+    with store._write():
+        if not same_task(store.task(tid), saved):
+            raise TaskError(f"#{tid} changed after it was set to not started, so there is nothing to undo")
+        store.restore_start(tid, saved["started_at"], saved["percent"])
 
 
 def undo_done(store: Store, tid: int, a: dict) -> None:
@@ -134,11 +145,10 @@ def undo_done(store: Store, tid: int, a: dict) -> None:
         with UNDO_LOCK:
             UNDO.pop(tid, None)
         # Check and restore in one transaction, so a terminal change cannot slip in between.
-        # Done times have one-second resolution, so a reopen and finish again from the
-        # terminal within the same second as the dashboard's done is not detected.
+        # The change counter catches any change since, even within the same second.
         with store._write():
             t = store.task(tid)
-            if t["completed_at"] != saved["completed_at"]:
+            if not same_task(t, saved):
                 # Reopened or finished again since (from the terminal, say): that newer change stands.
                 raise TaskError(f"#{tid} changed after it was marked done, so there is nothing to undo")
             store.restore_task(tid, saved["percent"], saved["started_at"], saved["someday"])

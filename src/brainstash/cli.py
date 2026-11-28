@@ -20,7 +20,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__ as VERSION
-from .db import MAX_NAME, MAX_TITLE, Store, TaskError, clean_text, default_db_path, name_key, parse
+from .db import MAX_NAME, MAX_TITLE, SCHEMA_VERSION, Store, TaskError, clean_text, default_db_path, name_key, parse
 
 DEFAULT_PORT = 8765
 INBOX = "Inbox"
@@ -681,6 +681,25 @@ def data_summary(path: Path) -> str:
             f"{daily} daily")
 
 
+def schema_text(path: Path) -> str:
+    """The data file's schema version, read-only, and how it compares with this stash's."""
+    if not path.exists():
+        return f"none yet; this version writes schema {SCHEMA_VERSION}"
+    try:
+        con = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2)
+        try:
+            v = con.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.Error as e:
+        return out(f"unknown ({e})", "red")
+    if v > SCHEMA_VERSION:
+        return out(f"{v}, newer than this version reads ({SCHEMA_VERSION}); upgrade brainstash", "red")
+    if v < SCHEMA_VERSION:
+        return f"{v}  {out(f'(upgraded to {SCHEMA_VERSION} the next time stash opens it)', 'gray')}"
+    return str(v)
+
+
 def cmd_status(port: int) -> int:
     """stash itself, its data, and the dashboard. Always exits 0: a stopped dashboard is not an error."""
     db = default_db_path()
@@ -689,6 +708,7 @@ def cmd_status(port: int) -> int:
     row("Python", python_text(platform.python_version(), sys.executable))
     row("Installed", install_source())
     row("Data file", f"{short_path(str(db))}  {out('(' + data_summary(db) + ')', 'gray')}")
+    row("Schema", schema_text(db))
     row("Dashboard log", short_path(str(db.parent / "dashboard.log")))
     say()
     dashboard_report(port)
@@ -823,7 +843,7 @@ def help_text() -> str:
         ("unstart ID [ID...]", "Set started tasks back to not started (clears start time and percent)"),
         ("ID PERCENT", "Set percent complete, 0-100; 100 marks it done"),
         ("done ID [ID...]", "Finish tasks; for a daily task, check it off for today (alias: finish, x)"),
-        ("reopen ID [ID...]", "Undo done: back at 75%, started; daily: unchecked today (alias: undo)"),
+        ("reopen ID [ID...]", "Undo done: back to its state before done; daily: unchecked (alias: undo)"),
         ("ID", "Show every timestamp for one task"),
         ("edit ID TEXT", "Change a task's text (everything after ID is text)"),
         ("mv ID PROJECT", "Move a task to another project or area (alias: move)"),
@@ -839,7 +859,7 @@ def help_text() -> str:
         ("ui --status", "Show whether the background dashboard is running, with its version and Python"),
         ("ui --restart", "Stop the background dashboard and start it again"),
         ("ui --stop", "Stop the background dashboard"),
-        ("status", "Version, Python, install, data file, and the dashboard (if it is running)"),
+        ("status", "Version, Python, install, data file and schema, and the dashboard if running"),
         ("context", "Plain summary of this folder's tasks, for scripts and editor hooks"),
         ("help", "Show this help (same as --help)"),
     ]
@@ -1065,8 +1085,16 @@ def run(opts: dict, pos: list[str]) -> int:
         need(args, 1, "reopen ID [ID...]")
 
         def reopen(tid):
+            saved = store.task(tid)["prev_percent"] is not None
             t = store.reopen_task(tid)
-            ok(f"Reopened #{t['id']}: {t['title']}")
+            if t["repeat"]:
+                ok(f"Reopened #{t['id']}: {t['title']}")
+            elif saved:
+                started = "started" if t["started_at"] else "not started"
+                where = ", in Someday" if t["someday"] else ""
+                ok(f"Reopened #{t['id']}: {t['title']} (back to {t['percent']}%, {started}{where}, as before it was done)")
+            else:
+                ok(f"Reopened #{t['id']}: {t['title']} (at {t['percent']}%: it was done before stash saved its earlier state)")
         return each_id(args, reopen)
     elif cmd == "edit":
         need(args, 2, "edit ID TEXT")

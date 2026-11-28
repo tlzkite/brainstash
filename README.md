@@ -63,8 +63,11 @@ uv tool upgrade --python 3.14 brainstash
 
 After that, the plain command works. `stash -v` shows the version you have. Your
 tasks are kept: they live in the data file (see Data below), not in the tool's
-install folder. A dashboard that was already running keeps the old version until the
-next `stash ui`, which restarts it on the new one.
+install folder. A new version may upgrade the data file the first time it opens it;
+older versions then refuse to open that file, so upgrade every install that uses it.
+A dashboard that was already running keeps the old version until the next `stash ui`,
+which restarts it on the new one; if the new version upgraded the data file, the old
+dashboard shows an error until then.
 
 ### Uninstall
 
@@ -159,7 +162,7 @@ shows. Task numbers count across all projects and areas, so yours will differ.
 | `stash unstart ID [ID...]` | Set started tasks back to not started; clears the start time and percent |
 | `stash ID PERCENT` | Set percent complete; 100 marks it done |
 | `stash done ID [ID...]` | Finish tasks, or check off a daily task for today (alias: `finish`, `x`) |
-| `stash reopen ID [ID...]` | Undo done; the task comes back at 75% and started, and a daily task is unchecked for today (alias: `undo`) |
+| `stash reopen ID [ID...]` | Undo done; the task gets back its percent, start, and someday from before it was done, and a daily task is unchecked for today (alias: `undo`) |
 | `stash ID` | Every timestamp for one task |
 | `stash edit ID TEXT` | Change a task's text (everything after ID is text) |
 | `stash mv ID PROJECT` | Move a task to another project or area (alias: `move`) |
@@ -175,7 +178,7 @@ shows. Task numbers count across all projects and areas, so yours will differ.
 | `stash ui --status` | Show whether the background dashboard is running, with its version and Python |
 | `stash ui --restart` | Stop the background dashboard and start it again |
 | `stash ui --stop` | Stop the background dashboard |
-| `stash status` | The installed version, its Python, how it was installed, the data file, and the dashboard if it is running |
+| `stash status` | The installed version, its Python, how it was installed, the data file and its schema version, and the dashboard if it is running |
 | `stash context` | Plain summary of this folder's tasks, for scripts and hooks |
 | `stash help` | Same as `stash --help` |
 
@@ -215,23 +218,25 @@ Status is worked out from activity, never set by hand:
 running after the command returns; `stash ui --status` shows whether it is running
 (with its process id, start time, version, and Python), and `stash ui --stop` stops
 it. `stash status` shows the same dashboard details along with stash's own version,
-Python, install source, and data file, or says the dashboard is not running. In the
-dashboard you can add tasks (press `n` on a project page), check them off, set
-progress with one click, rename, archive, and create projects and areas, and move or
-park tasks. A task started by mistake can be set back to not started from its "..."
-menu (Mark not started, with Undo). Finishing a regular task shows an Undo button for
-a few seconds that puts the task back exactly as it was the moment before you clicked
-(same percent, started or not, someday or not), even if you had just changed it from
-the terminal, so a misclick costs nothing. If the task was reopened or finished again
-after you finished it, Undo leaves the newer change alone (unless that happened
-within the same second, which it cannot tell apart). Reopening is different: `stash
-reopen`, or clicking the check on a finished task in the dashboard, puts the task
-back on the open list at 75% and started, since it was finished once. Only the Undo
-button restores the exact earlier state. A daily check-off has no Undo; click it
-again to uncheck. Changes made in the terminal show up within about 10 seconds.
+Python, install source, data file, and its schema version, or says the dashboard is
+not running. In the dashboard you can add tasks (press `n` on a project page), check
+them off, set progress with one click, rename, archive, and create projects and
+areas, and move or park tasks. A task started by mistake can be set back to not
+started from its "..." menu (Mark not started, with Undo). Finishing a regular task
+shows an Undo button for a few seconds that puts the task back exactly as it was the
+moment before you clicked (same percent, started or not, someday or not), even if you
+had just changed it from the terminal, so a misclick costs nothing. If the task was
+reopened or finished again after you finished it, Undo leaves the newer change alone.
+Reopening works any time later: `stash reopen`, or clicking the check on a finished
+task in the dashboard, puts the task back on the open list with the percent, start
+time, and someday setting it had just before it was done (parking or unparking it
+while done counts as its newest setting). A task finished with a version of stash
+older than 26.11.7 has no saved state, so it comes back at 75% and started, since it
+was finished once. A daily check-off has no Undo; click it again to uncheck. Changes
+made in the terminal show up within about 10 seconds.
 
 The header shows the version of the running dashboard, for example
-`brainstash (v26.11.5)`. If `stash ui` finds a dashboard from a different version
+`brainstash (v26.11.7)`. If `stash ui` finds a dashboard from a different version
 still running (say, after an upgrade), it restarts it on the installed version, and
 `stash ui --status` warns about the mismatch. A dashboard already on this version is
 left running; `stash ui --restart` stops it and starts it again (useful with an
